@@ -1,0 +1,137 @@
+name: Security
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 7 * * 1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+  pull-requests: read
+
+jobs:
+  codeql:
+    name: CodeQL C/C++
+    runs-on: windows-2022
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Setup vcpkg binary cache
+        uses: ./.github/actions/setup-vcpkg-cache
+        with:
+          triplet: x64-windows-static
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+
+      - name: Restore vcpkg packages for Server
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows-static --x-manifest-root=ServerUDTC++_v3
+
+      - name: Restore vcpkg packages for Agent
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows-static --x-manifest-root=AgentUDTC++_v7.2
+
+      # The application solutions build in vcpkg manifest mode and need the
+      # vcpkg MSBuild integration to resolve spdlog/openssl headers. Without
+      # it CodeQL's build fails with C1083 and reports a configuration error
+      # (this job had never succeeded). Same fix proven on windows-ci.yml and
+      # release-build.yml.
+      - name: Integrate vcpkg with MSBuild
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" integrate install
+
+      # Initialize after dependency restoration so CodeQL traces the
+      # application build without instrumenting third-party libraries.
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: c-cpp
+          build-mode: manual
+          queries: security-extended,security-and-quality
+
+      - name: Build applications
+        shell: pwsh
+        run: |
+          msbuild ServerUDTC++_v3\ServerUDTC++.sln /p:Configuration=Debug /p:Platform=x64 /p:TransferUDTWarningsAsErrors=true /p:TransferUDTRunCodeAnalysis=true /m
+          if ($LASTEXITCODE) { throw "Native CodeQL build failed" }
+          msbuild AgentUDTC++_v7.2\AgentUDTC++.sln /p:Configuration=Debug /p:Platform=x64 /p:TransferUDTWarningsAsErrors=true /p:TransferUDTRunCodeAnalysis=true /m
+          if ($LASTEXITCODE) { throw "Native CodeQL build failed" }
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+
+  dependency-review:
+    name: Dependency Review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Review dependency changes
+        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
+
+  secret-pattern-scan:
+    name: Secret Pattern Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Check tracked paths and secret patterns without logging values
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, re, sys
+          files = subprocess.check_output(['git','ls-files','-z']).decode('utf-8').strip('\0').split('\0')
+          reserved = re.compile(r'(?i)(?:^|/)(?:config(?:\.[^/]+)?\.properties|appsettings[^/]*\.json|\.env(?:\..*)?|\.npmrc|\.netrc|credentials(?:\..*)?|secrets?(?:\..*)?|[^/]+\.(?:dpapi|key|pfx|pem|p12|crt|cer|pub|jks|sqlite3?|db(?:-wal|-shm)?|log|zip|7z|bak|exe|dll|pdb))$|(?:^|/)(?:dist|logs?|data|e2e-runs|vcpkg_installed|node_modules|\.codex|\.claude|\.aws|\.ssh)(?:/|$)')
+          signatures = [
+              r'-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED |DSA )?PRIVATE KEY-----',
+              r'AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{24,}|xox[baprs]-[A-Za-z0-9-]{10,}',
+              r'(?i)security\.(?:client_psk\.[^\s=]+|psk)\s*=\s*[^\s#]+',
+              r'(?i)(?:password|passwd|secret|token|access_key|api_key|connectionstring)["\x27]?\s*[:=]\s*["\x27][^"\x27\r\n]{4,}["\x27]',
+              r'(?i)https?://[^/\s:]+:[^/\s]+@|[A-Z]:[\\/]Users[\\/]|(?:\b10\.|\b192\.168\.|\b172\.(?:1[6-9]|2\d|3[01])\.)\d{1,3}\.\d{1,3}\b',
+          ]
+          failures = 0
+          for name in files:
+              path = Path(name)
+              if reserved.search(name) or path.is_symlink():
+                  print('::error::Private or unsupported file in tracked tree')
+                  failures += 1
+                  continue
+              content = path.read_text(encoding='utf-8-sig')
+              if '\0' in content: raise ValueError('Unexpected binary file')
+              for number, line in enumerate(content.splitlines(),1):
+                  if any(re.search(pattern,line) for pattern in signatures):
+                      print(f'::error file={name},line={number}::Review potential secret or local deployment value')
+                      failures += 1
+          print(f'Inspected {len(files)} files. Findings: {failures}')
+          sys.exit(1 if failures else 0)
+          PY

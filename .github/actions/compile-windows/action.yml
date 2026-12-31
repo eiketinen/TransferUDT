@@ -1,0 +1,56 @@
+name: Build production projects
+description: Restore pinned native dependencies, rebuild both solutions and build the two .NET applications.
+inputs:
+  arch:
+    description: Architecture (x64 or x86)
+    required: true
+  configuration:
+    description: Native build configuration
+    default: Release
+  publish:
+    description: Create self-contained .NET release folders on the runner
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
+    - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+      with:
+        dotnet-version: '8.0.x'
+    - uses: ./.github/actions/setup-vcpkg-cache
+      with:
+        triplet: ${{ inputs.arch }}-windows-static
+    - name: Build Agent, Server, TransferCore, Dashboard and DatabaseTool
+      shell: pwsh
+      env:
+        ARCH: ${{ inputs.arch }}
+        CONFIGURATION: ${{ inputs.configuration }}
+        PUBLISH: ${{ inputs.publish }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ($env:ARCH -notin 'x64','x86' -or $env:CONFIGURATION -notin 'Release','Debug') { throw 'Invalid build target' }
+        $platform = if ($env:ARCH -eq 'x64') {'x64'} else {'Win32'}
+        $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
+        & "$env:VCPKG_ROOT\vcpkg.exe" integrate install
+        if ($LASTEXITCODE) { throw 'vcpkg integration failed' }
+        foreach ($project in @('ServerUDTC++_v3\ServerUDTC++.sln','AgentUDTC++_v7.2\AgentUDTC++.sln')) {
+          msbuild $project /m /t:Rebuild "/p:Configuration=$env:CONFIGURATION" "/p:Platform=$platform" /p:TransferUDTWarningsAsErrors=true /p:TransferUDTRunCodeAnalysis=true
+          if ($LASTEXITCODE) { throw "MSBuild failed for $project" }
+        }
+        $verb = if ($env:PUBLISH -eq 'true') {'publish'} else {'build'}
+        foreach ($project in @('DashboardWeb\DashboardWeb.csproj','tools\TransferUDT.DatabaseTool\TransferUDT.DatabaseTool.csproj')) {
+          dotnet $verb $project -c Release -r "win-$env:ARCH" --self-contained $env:PUBLISH
+          if ($LASTEXITCODE) { throw "dotnet $verb failed for $project" }
+        }
+        $agent = if ($platform -eq 'Win32') {"AgentUDTC++_v7.2\bin\Win32\$env:CONFIGURATION"} else {"AgentUDTC++_v7.2\bin\$env:CONFIGURATION"}
+        $suffix = "bin\Release\net8.0\win-$env:ARCH"
+        if ($env:PUBLISH -eq 'true') { $suffix += '\publish' }
+        $binaries = @("$agent\AgentUDTC++.exe","ServerUDTC++_v3\bin\$platform\$env:CONFIGURATION\ServerUDTC++.exe",
+          "DashboardWeb\$suffix\DashboardWeb.exe","tools\TransferUDT.DatabaseTool\$suffix\TransferUDT.DatabaseTool.exe")
+        foreach ($file in $binaries) {
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $file).ProviderPath)
+          $pe = [BitConverter]::ToInt32($bytes,60)
+          $expected = if ($platform -eq 'x64') {0x8664} else {0x14c}
+          if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne $expected) { throw "Wrong binary architecture: $file" }
+          Write-Output "$file SHA256 $((Get-FileHash -LiteralPath $file).Hash)"
+        }
