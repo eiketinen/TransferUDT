@@ -1,4 +1,6 @@
 #pragma once
+#include <map>
+#include <mutex>
 #include <string>
 #include <memory>
 #include <atomic>
@@ -41,6 +43,7 @@ public:
     void stop();
 
 private:
+    std::mutex watcherLifecycleMutex;
     // Database reference
     Database& database;
 
@@ -53,6 +56,9 @@ private:
     std::unique_ptr<NetworkManager> networkManager;
     std::unique_ptr<DashboardHeartbeatClient> dashboardHeartbeatClient;
     std::unique_ptr<ThreadPool> threadPool;
+    std::mutex fileWorkMutex;
+    std::map<std::wstring, bool> fileWorkState;
+    std::mutex stopMutex;
     std::mutex shutdownMutex;
     std::condition_variable shutdownCv;
     // Control flags

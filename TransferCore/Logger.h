@@ -126,4 +126,3 @@ private:
   static std::unique_ptr<Logger> instance;
   static std::once_flag initFlag;
 };
-

@@ -38,7 +38,7 @@ PooledUDTConnection::PooledUDTConnection(UDTConnectionPool* pool, std::shared_pt
  * @param conn Shared pointer to the UDTConnection object.
  */
 PooledUDTConnection::~PooledUDTConnection() {
-    release(); 
+    release();
 }
 /**
  * Constructs a PooledUDTConnection object, representing a connection obtained from the pool.
@@ -48,7 +48,7 @@ PooledUDTConnection::~PooledUDTConnection() {
  */
 PooledUDTConnection::PooledUDTConnection(PooledUDTConnection&& other) noexcept
     : pool_(other.pool_), connection_(std::move(other.connection_)), moved_out_(other.moved_out_) {
-    other.moved_out_ = true; 
+    other.moved_out_ = true;
 }
 /**
  * Constructs a PooledUDTConnection object, representing a connection obtained from the pool.
@@ -58,7 +58,7 @@ PooledUDTConnection::PooledUDTConnection(PooledUDTConnection&& other) noexcept
  */
 PooledUDTConnection& PooledUDTConnection::operator=(PooledUDTConnection&& other) noexcept {
     if (this != &other) {
-        release(); 
+        release();
         pool_ = other.pool_;
         connection_ = std::move(other.connection_);
         moved_out_ = other.moved_out_;

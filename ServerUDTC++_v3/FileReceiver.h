@@ -26,6 +26,8 @@ public:
     Stored,           /**< Chunk processed and stored successfully */
     AlreadyCompleted, /**< File already reconstructed on server; skip further
                          chunks */
+    RestartRequired, /**< Server discarded inconsistent partial state; Agent
+                        must resend the file from chunk zero */
     Failed,           /**< Chunk processing failed */
     JustCompleted /**< The file has just finished receiving its last chunk */
   };
@@ -52,6 +54,8 @@ public:
                              const std::vector<char> &chunkData);
 
 private:
+  enum class FinalizationResult { Published, RetryRequired, Failed };
+
   Database &database;
   std::unique_ptr<IFileIntegrityVerifier> verifier;
   ServerConfig &config;
@@ -104,14 +108,23 @@ private:
 
   fs::path getReconstructedFilePath(const std::string &clientAddress,
                                     const std::string &filename);
+  fs::path getStagingFilePath(const std::string &clientAddress,
+                              const std::string &filename,
+                              const std::string &transferId);
 
   /**
    * @brief Attempts to reconstruct a file from its successfully received
    * chunks. This method is intended to be run asynchronously.
    * @param filename The name of the file to reconstruct.
    */
-  void tryReconstructFile(const std::string &clientAddress,
-                          const std::string &filename);
+  FinalizationResult tryReconstructFile(const std::string &clientAddress,
+                                        const std::string &filename);
+  void resetPartialTransfer(const std::string &clientAddress,
+                            const std::string &filename,
+                            const fs::path &stagingPath,
+                            const std::string &reason);
+  fs::path migrateLegacyPartialFile(
+      const Database::InProgressFileInfo &info);
 
   bool hasSufficientDiskSpace(const fs::path &path,
                               uintmax_t requiredSpaceBytes);

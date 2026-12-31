@@ -6,6 +6,7 @@
 #include <vector>
 #include <stringapiset.h> // Para conversões de string
 #include "RadarConfig.h"
+#include "../TransferCore/PathEncoding.h"
 
 // Helper function to check excluded files
 static bool isFileExcluded(const fs::path& filePath) {
@@ -167,7 +168,7 @@ FileWatcher::~FileWatcher()
  */
 void FileWatcher::startWatching(std::function<void(const fs::path&)> fileCallback)
 {
-    std::string directoryPathStr = directoryPath.u8string();
+    std::string directoryPathStr = transferudt::pathToUtf8(directoryPath);
     // Check if directory exists
     if (!fs::exists(directoryPath)) {
         Logger::getInstance().error("FileWatcher::startWatching", "Directory for watching files does not exist: " + directoryPathStr);
@@ -226,7 +227,16 @@ void FileWatcher::startWatching(std::function<void(const fs::path&)> fileCallbac
 			Logger::getInstance().error("FileWatcher::startWatching", "Failed to initiate directory changes monitoring.");
             throw std::runtime_error("Failed to initiate directory changes monitoring.");
         }
-        watcherThread = std::thread(&FileWatcher::watcherThreadFunc, this, fileCallback);
+        watcherThread = std::thread([this, fileCallback]() {
+            try {
+                watcherThreadFunc(fileCallback);
+            } catch (const std::exception& e) {
+                Logger::safeError("FileWatcher", std::string("Watcher worker failed: ") + e.what());
+            } catch (...) {
+                Logger::safeError("FileWatcher", "Unknown watcher worker failure.");
+            }
+            running = false;
+        });
     }
     catch (const std::system_error& e) {
         running = false;
@@ -244,7 +254,7 @@ void FileWatcher::startWatching(std::function<void(const fs::path&)> fileCallbac
 
 // Enumerates current regular files so startup state is processed once.
 void FileWatcher::processExistingFiles(const std::function<void(const fs::path&)>& fileCallback) {
-    std::string directoryPathStr = directoryPath.u8string();
+    std::string directoryPathStr = transferudt::pathToUtf8(directoryPath);
     Logger::getInstance().info("FileWatcher::processExistingFiles", "Starting initial scan for existing files in: " + directoryPathStr);
     try {
         constexpr auto options = fs::directory_options::skip_permission_denied;
@@ -254,7 +264,7 @@ void FileWatcher::processExistingFiles(const std::function<void(const fs::path&)
 
             // Process only regular files inside the watched tree.
             if (isSafeWatchedRegularFile(directoryPath, entry.path())) {
-                std::string filePathStr = entry.path().u8string();
+                std::string filePathStr = transferudt::pathToUtf8(entry.path());
 
                 if (isFileExcluded(entry.path())) {
                     continue; // Pula o arquivo se estiver na lista de exclusão
@@ -270,7 +280,7 @@ void FileWatcher::processExistingFiles(const std::function<void(const fs::path&)
                 }
                 catch (...) {
                     Logger::getInstance().error("FileWatcher::processExistingFiles", "Unknown exception in file callback for existing file " + filePathStr);
-                }                
+                }
             }
         }
     }
@@ -325,16 +335,21 @@ bool FileWatcher::startReadDirectoryChanges() {
 void FileWatcher::stopWatching()
 {
     // Return early if watcher is not running.
-    if (!running.exchange(false)) { // Atomicamente define como false e obtém o valor anterior
-        return;
-    }
+    running = false;
+    // A worker may already have exited on an I/O error. Its joinable thread
+    // and OVERLAPPED handles still have to be released.
 
     Logger::getInstance().info("FileWatcher::stopWatching", "Stopping file watcher...");
 
     // Signal the watcher thread to stop.
     // Cancel pending ReadDirectoryChangesW to wake the waiting thread.
     if (hDir != INVALID_HANDLE_VALUE) {
-        CancelIoEx(hDir, &overlapped); // Cancela I/O pendente associado a este handle/overlapped
+        if (CancelIoEx(hDir, &overlapped)) {
+            // CancelIoEx is asynchronous. Do not release the OVERLAPPED buffer
+            // or its event until the kernel has completed the canceled read.
+            DWORD bytes = 0;
+            GetOverlappedResult(hDir, &overlapped, &bytes, TRUE);
+        }
     }
     // Also signal the event to guarantee WaitForSingleObject returns.
     if (overlapped.hEvent != NULL) {
@@ -375,7 +390,7 @@ void FileWatcher::stopWatching()
 void FileWatcher::watcherThreadFunc(std::function<void(const fs::path&)> fileCallback)
 {
     Logger::getInstance().info("FileWatcher::watcherThreadFunc", "Watcher thread started.");
-    
+
     processExistingFiles(fileCallback);
 
     while (running)
@@ -397,8 +412,18 @@ void FileWatcher::watcherThreadFunc(std::function<void(const fs::path&)> fileCal
                 DWORD error = GetLastError();
                 // ERROR_OPERATION_ABORTED is expected after CancelIoEx.
                 if (error == ERROR_OPERATION_ABORTED) {
-                    Logger::getInstance().info("FileWatcher::watcherThreadFunc", "ReadDirectoryChangesW operation aborted (likely stopping).");
-                    continue; // Volta para o início do loop para verificar 'running'
+                    if (!running) break;
+                    Logger::getInstance().warning("FileWatcher::watcherThreadFunc",
+                        "Unexpected directory read cancellation; rearming watcher without discarding transfer state.");
+                    ResetEvent(overlapped.hEvent);
+                    if (!startReadDirectoryChanges()) {
+                        running = false;
+                        break;
+                    }
+                    // Cancellation may have lost notifications. Reconcile
+                    // existing files only after a fresh read is armed.
+                    processExistingFiles(fileCallback);
+                    continue;
                 }
                 // ERROR_NOTIFY_ENUM_DIR may indicate the buffer was too small.
                 if (error == ERROR_NOTIFY_ENUM_DIR) {
@@ -445,13 +470,17 @@ void FileWatcher::watcherThreadFunc(std::function<void(const fs::path&)> fileCal
             DWORD offset = 0;
 
             do {
+                if (!running) {
+                    break;
+                }
+
                 // pNotify points to the current FILE_NOTIFY_INFORMATION.
                 pNotify = (FILE_NOTIFY_INFORMATION*)((BYTE*)buffer.data() + offset);
 
                 // Extract file name (WCHAR, not null-terminated).
                 std::wstring wFilename(pNotify->FileName, pNotify->FileNameLength / sizeof(WCHAR));
                 fs::path fullPath = fs::path(directoryPath) / wFilename; // Usa fs::path para juntar corretamente
-                std::string filePathStr = fullPath.u8string();
+                std::string filePathStr = transferudt::pathToUtf8(fullPath);
 
                 if (isFileExcluded(fullPath)) {
                     // Skip file when it is in the exclusion list.
@@ -467,7 +496,7 @@ void FileWatcher::watcherThreadFunc(std::function<void(const fs::path&)> fileCal
                     // Recheck if target is a safe regular file after the event.
                     if (isSafeWatchedRegularFile(directoryPath, fullPath))
                     {
-                       
+
                         Logger::getInstance().info("FileWatcher::watcherThreadFunc", "Detected new/modified/renamed file: " + filePathStr);
                         try {
                             fileCallback(fullPath);

@@ -4,6 +4,7 @@
 #include "SecurePacket.h"
 #include "ServerConfig.h"
 
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -21,6 +22,8 @@
  */
 namespace {
 constexpr const char *RESPONSE_FILE_ALREADY_EXISTS = "FILE_ALREADY_EXISTS";
+constexpr const char *RESPONSE_RETRY_FILE = "RETRY_FILE";
+std::atomic<bool> testAckDropConsumed{false};
 
 uint64_t maxSecureControlContentLength() {
   return SecurePacket::MaxSessionEncryptedContentLength(
@@ -417,6 +420,29 @@ void ClientHandler::handleClient() {
                                  "or storage in Server.");
       }
 
+      if (receiveResult == FileReceiver::ReceiveResult::RestartRequired) {
+        Logger::getInstance().warningC(
+            "HandleClient", chunk.getFilename(),
+            "Server reset inconsistent partial state for '{}'. Requesting a "
+            "full Agent retry.",
+            chunk.getFilename());
+        if (!sendControlMessage(RESPONSE_RETRY_FILE)) {
+          Logger::getInstance().errorC(
+              "HandleClient", chunk.getFilename(),
+              "Failed to send RETRY_FILE to client {}.", client);
+        }
+        std::string clientCommand;
+        if (receiveControlMessage(clientCommand) &&
+            clientCommand != "CLOSE_NOW") {
+          Logger::getInstance().warningC(
+              "HandleClient", chunk.getFilename(),
+              "Unexpected command '{}' after RETRY_FILE from {}.",
+              clientCommand, client);
+        }
+        running = false;
+        continue;
+      }
+
       if (receiveResult == FileReceiver::ReceiveResult::AlreadyCompleted) {
         Logger::getInstance().infoC(
             "HandleClient", chunk.getFilename(),
@@ -452,6 +478,18 @@ void ClientHandler::handleClient() {
           "Chunk processed " + std::to_string(chunk.getChunkNumber()) + " of " +
               std::to_string(chunk.getTotalChunk() - 1) + " for file " +
               chunk.getFilename() + " from client " + client);
+
+      if (ServerConfig::getInstance()
+              .shouldDropAckAfterPersistOnceForTest() &&
+          !testAckDropConsumed.exchange(true)) {
+        Logger::getInstance().warningC(
+            "HandleClient", chunk.getFilename(),
+            "E2E hook dropped ACK after persisting chunk {} for '{}'.",
+            chunk.getChunkNumber(), chunk.getFilename());
+        connection.close();
+        running = false;
+        continue;
+      }
 
       const int simulatedAckDelayMillis =
           ServerConfig::getInstance().getSimulatedAckDelayMillis(
@@ -501,18 +539,16 @@ void ClientHandler::handleClient() {
                                   "Exception in client handler {}: {}", client,
                                   e.what());
       circuitBreaker.reportFailure();
-      const bool sent = sendErrorToClient("FAILED: request rejected");
-      if (!sent || !connection.isConnected()) {
-        running = false;
-      }
+      (void)sendErrorToClient("FAILED: request rejected");
+      // A failed frame may leave unread bytes. End this session and let the
+      // Agent retry from its persisted state instead of resuming the loop.
+      return;
     } catch (...) {
       Logger::getInstance().error(
           "HandleClient", "Unknown exception in client handler {}", client);
       circuitBreaker.reportFailure();
-      const bool sent = sendErrorToClient("FAILED: Unknown");
-      if (!sent || !connection.isConnected()) {
-        running = false;
-      }
+      (void)sendErrorToClient("FAILED: Unknown");
+      return;
     }
   }
 

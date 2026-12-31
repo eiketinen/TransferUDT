@@ -1,72 +1,53 @@
-# Build outputs
-bin/
-obj/
-x64/
-Debug/
-Release/
-*.exe
-*.dll
-*.lib
-*.exp
-*.pdb
-*.ilk
-*.obj
-*.idb
-*.tlog
-*.recipe
-*.log
-*.lastbuildstate
-*.FileListAbsolute.txt
-
-# Visual Studio
-.vs/
-*.user
-*.suo
-*.VC.db
-*.VC.VC.opendb
-ipch/
-
-# vcpkg installed packages
-vcpkg_installed/
-.cache/
-
-# Runtime state
-*.db
-*.db-shm
-*.db-wal
-*.sqlite
-*.sqlite3
-*.resolved
-data/
-storage/
-reconstructed/
-logs/
-log/
-e2e-runs/
-
-# Local configuration and secrets
-config.properties
-*.local.properties
+# Local runtime and credentials
+*.properties
+appsettings*.json
+*.config
+.env
+.env.*
+*.private.*
 *.secret*
 *.pem
-*.crl
-*.key
 *.pfx
 *.p12
-
-# Release build byproducts under dist/.
-# The release pipeline regenerates installers, staging dirs, extracted
-# release folders and asset-generator output on every run. Keep only the
-# committed official artifacts: the versioned .zip packages and checksums.
-/dist/*
-!/dist/releases/
-/dist/releases/*
-!/dist/releases/*.zip
-!/dist/releases/*-SHA256SUMS.txt
-
-# OS/editor files
-Thumbs.db
-Desktop.ini
-*.lnk
-.idea/
+*.crt
+*.cer
+*.pub
+*.key
+*.dpapi
+*.der
+*.crl
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.zip
+*.7z
+*.bak
+*.exe
+*.pdb
+*.dll
+*.obj
+*.lib
+*.user
+*.suo
+.vs/
 .vscode/
+.idea/
+.claude/
+.codex/
+.agents/
+bin/
+obj/
+dist/
+data/
+storage/
+logs/
+log/
+tests/
+*Tests/
+*Tests.vcxproj*
+vcpkg_installed/
+graphify-out/
+e2e-runs/
+.cache/
+*-DESKTOP-*

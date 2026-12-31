@@ -2,6 +2,7 @@
 #include "ChunkPacketParser.h"
 #include "RadarConfig.h"
 #include "WatchedPathMapper.h"
+#include "../TransferCore/PathEncoding.h"
 #include <algorithm>
 #include <cstdint>
 #include <cwctype>
@@ -167,7 +168,7 @@ bool FileProcessor::processFile(
     std::function<FileProcessor::ChunkProcessingResult(
         const ChunkMetadata &, const std::vector<char> &, uint64_t, uint64_t)>
         chunkProcessorFunc) {
-  std::string filename = filePath.filename().u8string();
+  std::string filename = transferudt::pathToUtf8(filePath.filename());
   std::shared_ptr<std::mutex> activeFileMutex;
   {
     std::lock_guard<std::mutex> lock(activeFileMutexesMutex_);
@@ -214,7 +215,7 @@ bool FileProcessor::processFile(
 
     const auto &config = RadarConfig::getInstance();
     const std::string transferId =
-        fileVerifier.calculateFileHash(filePath.u8string());
+        fileVerifier.calculateFileHash(transferudt::pathToUtf8(filePath));
     if (transferId.size() != ChunkPacketParser::kTransferIdHexLength) {
       throw std::runtime_error("Error calculating transfer identity: " +
                                filename);
@@ -292,7 +293,7 @@ bool FileProcessor::splitFile(
         const ChunkMetadata &, const std::vector<char> &, uint64_t, uint64_t)>
         chunkProcessorFunc) {
   // Extract filepath from path
-  std::string filepath = filePath.u8string();
+  std::string filepath = transferudt::pathToUtf8(filePath);
   std::string relativeDirectory;
   WatchedPathMapper::TryBuildRelativeDirectory(
       filePath, RadarConfig::getInstance().getDataDirs(), relativeDirectory);
@@ -338,7 +339,9 @@ bool FileProcessor::splitFile(
       if (readChunkSize == 0 ||
           readChunkSize >
               static_cast<DWORDLONG>(
-                  (std::numeric_limits<std::streamsize>::max)())) {
+                  (std::numeric_limits<std::streamsize>::max)()) ||
+          readChunkSize >
+              static_cast<DWORDLONG>((std::numeric_limits<std::size_t>::max)())) {
         Logger::getInstance().critical(
             "FileProcessor::splitFile",
             "Invalid chunk size selected: " + std::to_string(readChunkSize));
@@ -357,7 +360,7 @@ bool FileProcessor::splitFile(
       }
 
       // Resize buffer to actual bytes read
-      buffer.resize(bytesRead);
+      buffer.resize(static_cast<std::size_t>(bytesRead));
 
       // Calculate hash of the chunk
       std::string hash = fileVerifier.calculateChunkHash(buffer);
@@ -391,6 +394,7 @@ bool FileProcessor::splitFile(
           (sendResult == ChunkProcessingResult::SkipRemainingFile);
 
       if (sendResult == ChunkProcessingResult::Failed) {
+        success = false;
         Logger::getInstance().warning("FileProcessor::splitFile",
                                       "Error sending chunk " +
                                           std::to_string(chunkNumber) +
@@ -408,7 +412,7 @@ bool FileProcessor::splitFile(
                                totalChunksForPacket,
                                static_cast<int>(bytesRead),
                                static_cast<int>(bytesRead), hash, filePath,
-                               chunkSent ? "success" : "failed", chunkOffset,
+                               chunkSent ? "success" : "pending", chunkOffset,
                                transferId);
         } catch (const std::exception &e) {
           Logger::getInstance().critical("FileProcessor::splitFile",
@@ -426,6 +430,9 @@ bool FileProcessor::splitFile(
       }
 
       // Prepare for next chunk
+      if (sendResult == ChunkProcessingResult::Deferred) {
+        return false;
+      }
       ++chunkNumber;
       if (skipRemainingFile) {
         break;

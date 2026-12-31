@@ -2,6 +2,7 @@
 #pragma once
 #include "ChunkMetadata.h"
 #include "Logger.h"
+#include <cstdint>
 #include <filesystem> // Para std::filesystem::path in
 #include <memory>
 #include <mutex>
@@ -19,7 +20,8 @@ namespace fs = std::filesystem;
 // RAII para controle transacional
 class TransactionGuard {
 public:
-  explicit TransactionGuard(std::shared_ptr<SQLiteConnection> conn);
+  TransactionGuard(std::shared_ptr<SQLiteConnection> conn,
+                   std::recursive_mutex &writerMutex);
   ~TransactionGuard() noexcept;
 
   void commit();
@@ -27,6 +29,7 @@ public:
 
 private:
   std::shared_ptr<SQLiteConnection> m_conn;
+  std::unique_lock<std::recursive_mutex> m_writerLock;
   bool m_committed;
 };
 
@@ -35,14 +38,15 @@ public:
   static Database &getInstance();
   static void initialize(const std::string &dbPath = "");
 
-  void beginTransaction();
-  void commitTransaction();
-  void rollbackTransaction();
-
   void insertChunk(const std::string &client, const std::string &filename,
                    int chunkNumber, int totalChunk, const std::string &hash,
                    const fs::path &filePath,
-                   const std::string &transferId = "");
+                   const std::string &transferId = "",
+                   uint64_t chunkOffset = 0, uint64_t chunkSize = 0,
+                   uint64_t totalFileSize = 0);
+  void updateChunkFilePath(const std::string &client,
+                           const std::string &filename,
+                           const fs::path &filePath);
   void updateChunkStatus(const std::string &client, const std::string &filename,
                          int chunkNumber, const std::string &status);
   int getTotalChunkCount(const std::string &client,
@@ -68,6 +72,13 @@ public:
                                const std::string &filename);
   void deleteChunksByFile(const std::string &clientAddress,
                           const std::string &filename);
+  void resetTransferState(const std::string &clientAddress,
+                          const std::string &filename,
+                          bool deleteReconstructedFile);
+  void completeReconstructedFile(const std::string &clientAddress,
+                                 const std::string &filename,
+                                 const fs::path &path,
+                                 const std::string &transferId);
 
   void logError(const std::string &errorMessage, int errorCode = 0,
                 const std::string &severity = "ERROR",
@@ -77,6 +88,8 @@ public:
   struct InProgressFileInfo {
     std::string clientAddress;
     std::string filename;
+    std::string transferId;
+    fs::path filePath;
     int totalChunks;
     int successfulCount;
   };
@@ -88,17 +101,21 @@ public:
   virtual ~Database();
   Database(const std::string dbPath);
 
+#ifdef TRANSFERUDT_TESTING
+  static void setMigrationFailureForTesting(bool enabled);
+#endif
+
 private:
   Database() = delete;
   Database(const Database &) = delete;
   Database &operator=(const Database &) = delete;
 
   std::string m_dbPath;
+  std::recursive_mutex m_writeMutex;
   std::shared_ptr<SQLiteConnection> getConnection();
 
   static std::unique_ptr<Database> instance;
   static std::once_flag initFlag;
-  static thread_local bool m_isTransactionActive;
 };
 
 class SQLiteConnection {
@@ -122,10 +139,12 @@ public:
   void bindText16(int index, const std::wstring &text);
   void bindText(int index, const std::string &text);
   void bindInt(int index, int value);
+  void bindInt64(int index, int64_t value);
   bool step();
   std::string getText(int column) const;
   std::wstring getText16(int column) const;
   int getInt(int column) const;
+  int64_t getInt64(int column) const;
 
   SQLiteStatement(const SQLiteStatement &) = delete;
   SQLiteStatement &operator=(const SQLiteStatement &) = delete;

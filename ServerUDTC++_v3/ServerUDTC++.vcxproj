@@ -256,6 +256,7 @@ echo Post-Build: Arquivos de dependencia copiados para $(SolutionDir)bin\$(Platf
     <ClInclude Include="ClientHandler.h" />
     <ClInclude Include="Database.h" />
     <ClInclude Include="FileReceiver.h" />
+    <ClInclude Include="FileReceiverInternal.h" />
     <ClInclude Include="ServerConfig.h" />
     <ClInclude Include="ServerUDT.h" />
     <ClInclude Include="UDTConnection.h" />
@@ -264,6 +265,8 @@ echo Post-Build: Arquivos de dependencia copiados para $(SolutionDir)bin\$(Platf
     <ClCompile Include="ClientHandler.cpp" />
     <ClCompile Include="Database.cpp" />
     <ClCompile Include="FileReceiver.cpp" />
+    <ClCompile Include="FileReconstructor.cpp" />
+    <ClCompile Include="FileStorageBudget.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="ServerConfig.cpp" />
     <ClCompile Include="ServerUDT.cpp" />
@@ -271,8 +274,8 @@ echo Post-Build: Arquivos de dependencia copiados para $(SolutionDir)bin\$(Platf
   </ItemGroup>
   <ItemGroup>
     <None Include="..\..\..\..\ServerRadar\config\config-prd.properties" />
-    <None Include="config.properties" />
   </ItemGroup>
+  <Import Project="..\build\TransferUDT.Cpp.props" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets"></ImportGroup>
   <Target Name="FinalizeBuildStatus">
@@ -285,6 +288,3 @@ echo Post-Build: Arquivos de dependencia copiados para $(SolutionDir)bin\$(Platf
     </ProjectReference>
   </ItemGroup>
 </Project>
-
-
-

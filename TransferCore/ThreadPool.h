@@ -36,6 +36,15 @@ public:
     void addTask(std::function<void()> task);
 
     /**
+     * Add a task while applying bounded producer backpressure.
+     * Waits for queue capacity or shutdown instead of dropping burst work.
+     * This is an external-producer API. A worker from this same pool must not
+     * call it because a saturated bounded queue could deadlock all workers.
+     * @throws std::runtime_error if the pool is stopped.
+     */
+    void addTaskBlocking(std::function<void()> task);
+
+    /**
      * Stop the thread pool
      * This will wait for all tasks to complete
      */
@@ -74,6 +83,7 @@ private:
 
     // Synchronization
     mutable std::mutex queueMutex;
+    std::mutex stopMutex;
     std::condition_variable condition;
 
     // Queue capacity

@@ -137,6 +137,9 @@ VOID WINAPI ServiceCtrlHandler(DWORD CtrlCode)
 // --- Service Main Function ---
 VOID WINAPI ServiceMain(DWORD argc, LPWSTR* argv)
 {
+    (void)argc;
+    (void)argv;
+
     // 1. Registrar o handler de controle do serviço com o SCM (Service Control Manager)
     g_ServiceStatusHandle = RegisterServiceCtrlHandlerW(SERVICE_NAME, ServiceCtrlHandler);
     if (g_ServiceStatusHandle == NULL)
@@ -317,7 +320,7 @@ int main(int argc, char* argv[]) // Standard entry point
         }
         catch (const std::exception& e) {
             printf("FATAL ERROR during console run: %s\n", e.what());
-            Logger::getInstance().critical("main-debug", std::string("FATAL ERROR during console run: ") + e.what());            
+            Logger::getInstance().critical("main-debug", std::string("FATAL ERROR during console run: ") + e.what());
             g_Server.reset(); // Clean up if possible
             return 1;
         }

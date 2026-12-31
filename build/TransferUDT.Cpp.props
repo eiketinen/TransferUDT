@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <TransferUDTWarningsAsErrors Condition="'$(TransferUDTWarningsAsErrors)' == ''">false</TransferUDTWarningsAsErrors>
+    <TransferUDTEnableASan Condition="'$(TransferUDTEnableASan)' == ''">false</TransferUDTEnableASan>
+    <TransferUDTRunCodeAnalysis Condition="'$(TransferUDTRunCodeAnalysis)' == ''">false</TransferUDTRunCodeAnalysis>
+    <EnableASAN Condition="'$(TransferUDTEnableASan)' == 'true' and '$(Platform)' == 'x64'">true</EnableASAN>
+    <RunCodeAnalysis Condition="'$(TransferUDTRunCodeAnalysis)' == 'true'">true</RunCodeAnalysis>
+    <LinkIncremental Condition="'$(TransferUDTEnableASan)' == 'true'">false</LinkIncremental>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
+      <TreatWarningAsError Condition="'$(TransferUDTWarningsAsErrors)' == 'true'">true</TreatWarningAsError>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ConformanceMode>true</ConformanceMode>
+      <SDLCheck>true</SDLCheck>
+      <AdditionalOptions>/utf-8 /external:anglebrackets %(AdditionalOptions)</AdditionalOptions>
+      <PreprocessorDefinitions Condition="'$(TransferUDTEnableASan)' == 'true'">_DISABLE_VECTOR_ANNOTATION;_DISABLE_STRING_ANNOTATION;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>

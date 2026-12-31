@@ -21,8 +21,17 @@ ThreadPool::ThreadPool(size_t numThreads, size_t maxPendingTasksArg)
         throw std::invalid_argument("Thread pool queue capacity must be positive");
     }
 
-    for (size_t i = 0; i < numThreads; ++i) {
-        workers.emplace_back([this] { workerThread(); });
+    try {
+        for (size_t i = 0; i < numThreads; ++i) {
+            workers.emplace_back([this] { workerThread(); });
+        }
+    } catch (...) {
+        // A partially constructed vector of joinable threads would terminate
+        // the entire Windows service if thread creation fails.
+        stopped = true;
+        condition.notify_all();
+        for (auto& worker : workers) if (worker.joinable()) worker.join();
+        throw;
     }
 
     Logger::getInstance().info("ThreadPool", "Thread pool initialized with " +
@@ -58,8 +67,30 @@ void ThreadPool::addTask(std::function<void()> task)
     condition.notify_one();
 }
 
+void ThreadPool::addTaskBlocking(std::function<void()> task)
+{
+    {
+        std::unique_lock<std::mutex> lock(queueMutex);
+        condition.wait(lock, [this] {
+            return stopped || tasks.size() < maxPendingTasks;
+        });
+
+        if (stopped) {
+            throw std::runtime_error("Cannot add task to stopped thread pool");
+        }
+
+        tasks.push(std::move(task));
+    }
+
+    condition.notify_one();
+}
+
 void ThreadPool::stop()
 {
+    // Serialize the whole shutdown so every concurrent caller returns only
+    // after the same worker-drain and join operation has completed.
+    std::unique_lock<std::mutex> stopLock(stopMutex);
+
     {
         std::unique_lock<std::mutex> lock(queueMutex);
 
@@ -85,7 +116,7 @@ void ThreadPool::stop()
     // Clear the worker vector
     workers.clear();
 
-    Logger::getInstance().info("ThreadPool", "Thread pool stopped");
+    Logger::safeInfo("ThreadPool", "Thread pool stopped");
 }
 
 bool ThreadPool::isRunning() const
@@ -131,15 +162,18 @@ void ThreadPool::workerThread()
             tasks.pop();
         }
 
+        // Wake bounded producers after capacity becomes available.
+        condition.notify_all();
+
         // Execute the task
         try {
             task();
         }
         catch (const std::exception& e) {
-            Logger::getInstance().error("ThreadPool", "Exception in worker thread: " + std::string(e.what()));
+            Logger::safeError("ThreadPool", "Exception in worker thread: " + std::string(e.what()));
         }
         catch (...) {
-            Logger::getInstance().error("ThreadPool", "Unknown exception in worker thread");
+            Logger::safeError("ThreadPool", "Unknown exception in worker thread");
         }
     }
 }

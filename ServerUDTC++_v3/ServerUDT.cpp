@@ -406,8 +406,10 @@ void ServerUDT::configureServerSocketOptions() {
 
   // Set linger options (optional, can help ensure data is sent on close)
   linger lingerOpt;
-  lingerOpt.l_onoff = ServerConfig::getInstance().getLingerOnOff();
-  lingerOpt.l_linger = ServerConfig::getInstance().getLingerTime();
+  lingerOpt.l_onoff =
+      static_cast<u_short>(ServerConfig::getInstance().getLingerOnOff());
+  lingerOpt.l_linger =
+      static_cast<u_short>(ServerConfig::getInstance().getLingerTime());
 
   if (UDT::setsockopt(serverSocket, 0, UDT_LINGER, &lingerOpt,
                       sizeof(linger)) == UDT::ERROR) {

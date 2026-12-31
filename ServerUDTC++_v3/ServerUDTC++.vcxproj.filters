@@ -42,6 +42,9 @@
     <ClInclude Include="FileReceiver.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="FileReceiverInternal.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="ServerUDT.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -84,6 +87,12 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="FileReceiver.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="FileReconstructor.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="FileStorageBudget.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="ServerUDT.cpp">

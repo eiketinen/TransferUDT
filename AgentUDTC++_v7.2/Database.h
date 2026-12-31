@@ -32,7 +32,8 @@ struct TransferMetricsSnapshot {
 class TransactionGuard {
 public:
   /// Starts a transaction on the provided connection.
-  explicit TransactionGuard(std::shared_ptr<SQLiteConnection> conn);
+  TransactionGuard(std::shared_ptr<SQLiteConnection> conn,
+                   std::recursive_mutex &writerMutex);
   /// Rolls back automatically when commit() was not called.
   ~TransactionGuard() noexcept;
 
@@ -43,6 +44,7 @@ public:
 
 private:
   std::shared_ptr<SQLiteConnection> m_conn;
+  std::unique_lock<std::recursive_mutex> m_writerLock;
   bool m_committed;
 };
 
@@ -52,13 +54,6 @@ public:
   static Database &getInstance();
   /// Initializes the singleton on first call with the provided DB path.
   static void initialize(const std::string &dbPath = "");
-
-  /// Begins a thread-local transaction when one is not active yet.
-  void beginTransaction();
-  /// Commits the active thread-local transaction.
-  void commitTransaction();
-  /// Rolls back the active thread-local transaction.
-  void rollbackTransaction();
 
   /// Inserts chunk metadata with default status behavior.
   void insertChunk(const fs::path &filename, int chunkNumber, int totalChunk,
@@ -82,6 +77,10 @@ public:
   /// Updates the status of a specific chunk.
   void updateChunkStatus(const fs::path &filePath, int chunkNumber,
                          const std::string &status);
+
+  /// Marks every chunk for one file as failed so a Server-requested integrity
+  /// retry restarts from chunk zero.
+  void resetFileChunksForRetry(const fs::path &filePath);
 
   /// Updates retry counter for a specific chunk.
   void updateChunkRetries(const fs::path &filePath, int chunkNumber,
@@ -130,6 +129,10 @@ public:
   /// Returns files currently tracked as failed.
   std::vector<fs::path> getFailedFiles();
 
+  /// Repairs unambiguous filename-only legacy keys after a validated backup.
+  /// Existing canonical keys, ambiguous matches and history are never deleted.
+  size_t repairLegacyFilePaths(const std::vector<std::string>& watchedRoots);
+
   /// Persists an application error row.
   void logError(const std::string &errorMessage, int errorCode = 0,
                 const std::string &severity = "ERROR",
@@ -138,6 +141,11 @@ public:
   /// Releases database resources.
   virtual ~Database();
 
+#ifdef TRANSFERUDT_TESTING
+  static std::unique_ptr<Database> createForTesting(std::string dbPath);
+  static void setMigrationFailureForTesting(bool enabled);
+#endif
+
 private:
   explicit Database(std::string dbPath);
   Database() = delete;
@@ -145,11 +153,11 @@ private:
   Database &operator=(const Database &) = delete;
 
   std::string m_dbPath;
+  std::recursive_mutex m_writeMutex;
   std::shared_ptr<SQLiteConnection> getConnection();
 
   static std::unique_ptr<Database> instance;
   static std::once_flag initFlag;
-  static thread_local bool m_isTransactionActive;
 };
 
 class SQLiteConnection {

@@ -31,7 +31,9 @@ public:
     enum class ChunkSendResult {
         Success,        /**< Chunk delivered successfully */
         Failure,        /**< Chunk delivery failed */
-        AlreadyExists   /**< Server reported the file already exists; skip remaining chunks */
+        AlreadyExists,  /**< Server reported the file already exists; skip remaining chunks */
+        RetryFile,      /**< Server discarded partial state; resend every chunk */
+        Deferred        /**< Server refused the request; preserve pending state */
     };
     /**
      * Constructor
@@ -99,6 +101,11 @@ public:
     bool sendPendingFailedChunks(const std::atomic<bool>& is_running, std::unique_ptr<FileProcessor> &fileProcessor, int maxRetriesAbandon);
 
     uint64_t getRecommendedChunkSize(uint64_t remainingBytes = 0) const;
+    bool isDeliveryDeferred() const;
+
+#ifdef TRANSFERUDT_TESTING
+    friend struct NetworkManagerTestAccess;
+#endif
 
 private:
 
@@ -146,6 +153,10 @@ private:
     };
 
     std::vector<TargetContext> targets;
+    mutable std::mutex deliveryBackoffMutex;
+    std::map<std::string, std::chrono::steady_clock::time_point> deferredTargets;
+    bool isTargetDeferred(const TargetContext& target) const;
+    void deferTarget(const TargetContext& target);
 
     ChunkSendResult sendChunkToTarget(TargetContext& target, const ChunkMetadata& chunk, const std::vector<char>& data, uint64_t chunkOffset, uint64_t totalFileSize, const std::atomic<bool>* is_running);
     ChunkSendResult sendPendingChunkToTarget(TargetContext& target, const ChunkMetadata& chunk, const std::vector<char>& data, int& retryAccumulator, uint64_t chunkOffset, uint64_t totalFileSize, const std::atomic<bool>& is_running);

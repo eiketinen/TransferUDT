@@ -1,6 +1,8 @@
 ﻿#include "Logger.h"
 
+#include <limits>
 #include <regex>
+#include <stdexcept>
 
 std::unique_ptr<Logger> Logger::instance;
 std::once_flag Logger::initFlag;
@@ -34,6 +36,15 @@ Logger &Logger::getInstance() {
 void Logger::configureLogger(const std::string &logFile,
                              std::uintmax_t maxSizeBytes, int backupCount,
                              const std::string &flushLevel) {
+  if (maxSizeBytes > std::numeric_limits<std::size_t>::max()) {
+    throw std::overflow_error("Log rotation size exceeds the platform limit.");
+  }
+  if (backupCount < 0) {
+    throw std::invalid_argument("Log backup count cannot be negative.");
+  }
+  const auto rotationSize = static_cast<std::size_t>(maxSizeBytes);
+  const auto rotationFiles = static_cast<std::size_t>(backupCount);
+
 #ifdef _WIN32
 #include <windows.h>
   // No início da função configureLogger:
@@ -42,7 +53,7 @@ void Logger::configureLogger(const std::string &logFile,
 
   auto consoleSink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
   auto rotatingSink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-      logFile, maxSizeBytes, backupCount);
+      logFile, rotationSize, rotationFiles);
 
   std::vector<spdlog::sink_ptr> sinks{consoleSink, rotatingSink};
   spdlogger =
@@ -89,6 +100,7 @@ void Logger::setMinLevel(Level level) {
 }
 
 void Logger::setConsoleOutput(bool enabled) {
+  (void)enabled;
   // No spdlog isso é feito ajustando os sinks. Aqui é omitido para
   // simplificação. Poderia remover/adicionar `stdout_sink` dinamicamente.
 }
