@@ -68,9 +68,9 @@ jobs:
       - name: Build applications
         shell: pwsh
         run: |
-          msbuild ServerUDTC++_v3\ServerUDTC++.sln /p:Configuration=Debug /p:Platform=x64 /p:TransferUDTWarningsAsErrors=true /p:TransferUDTRunCodeAnalysis=true /m
+          msbuild ServerUDTC++_v3\ServerUDTC++.sln /t:Rebuild /p:Configuration=Debug /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:TransferUDTWarningsAsErrors=true /p:TransferUDTRunCodeAnalysis=true /m
           if ($LASTEXITCODE) { throw "Native CodeQL build failed" }
-          msbuild AgentUDTC++_v7.2\AgentUDTC++.sln /p:Configuration=Debug /p:Platform=x64 /p:TransferUDTWarningsAsErrors=true /p:TransferUDTRunCodeAnalysis=true /m
+          msbuild AgentUDTC++_v7.2\AgentUDTC++.sln /t:Rebuild /p:Configuration=Debug /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:TransferUDTWarningsAsErrors=true /p:TransferUDTRunCodeAnalysis=true /m
           if ($LASTEXITCODE) { throw "Native CodeQL build failed" }
 
       - name: Perform CodeQL Analysis

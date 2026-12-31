@@ -34,7 +34,7 @@ runs:
         & "$env:VCPKG_ROOT\vcpkg.exe" integrate install
         if ($LASTEXITCODE) { throw 'vcpkg integration failed' }
         foreach ($project in @('ServerUDTC++_v3\ServerUDTC++.sln','AgentUDTC++_v7.2\AgentUDTC++.sln')) {
-          msbuild $project /m /t:Rebuild "/p:Configuration=$env:CONFIGURATION" "/p:Platform=$platform" /p:TransferUDTWarningsAsErrors=true /p:TransferUDTRunCodeAnalysis=true
+          msbuild $project /m /t:Rebuild "/p:Configuration=$env:CONFIGURATION" "/p:Platform=$platform" /p:PreferredToolArchitecture=x64 /p:TransferUDTWarningsAsErrors=true /p:TransferUDTRunCodeAnalysis=true
           if ($LASTEXITCODE) { throw "MSBuild failed for $project" }
         }
         $verb = if ($env:PUBLISH -eq 'true') {'publish'} else {'build'}
