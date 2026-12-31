@@ -21,12 +21,12 @@ permissions:
 jobs:
   codeql:
     name: CodeQL C/C++
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 120
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Setup vcpkg binary cache
         uses: ./.github/actions/setup-vcpkg-cache
@@ -34,7 +34,7 @@ jobs:
           triplet: x64-windows-static
 
       - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
 
       - name: Restore vcpkg packages for Server
         shell: pwsh
@@ -59,19 +59,22 @@ jobs:
       # Initialize after dependency restoration so CodeQL traces the
       # application build without instrumenting third-party libraries.
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           languages: c-cpp
+          build-mode: manual
           queries: security-extended,security-and-quality
 
       - name: Build applications
         shell: pwsh
         run: |
-          msbuild ServerUDTC++_v3\ServerUDTC++.vcxproj /p:Configuration=Debug /p:Platform=x64 /m
-          msbuild AgentUDTC++_v7.2\AgentUDTC++.vcxproj /p:Configuration=Debug /p:Platform=x64 /m
+          msbuild ServerUDTC++_v3\ServerUDTC++.sln /t:Rebuild /p:Configuration=Debug /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:TransferUDTWarningsAsErrors=true /p:TransferUDTRunCodeAnalysis=true /m
+          if ($LASTEXITCODE) { throw "Native CodeQL build failed" }
+          msbuild AgentUDTC++_v7.2\AgentUDTC++.sln /t:Rebuild /p:Configuration=Debug /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:TransferUDTWarningsAsErrors=true /p:TransferUDTRunCodeAnalysis=true /m
+          if ($LASTEXITCODE) { throw "Native CodeQL build failed" }
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
 
   dependency-review:
     name: Dependency Review
@@ -84,10 +87,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Review dependency changes
-        uses: actions/dependency-review-action@v4
+        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
 
   secret-pattern-scan:
     name: Secret Pattern Scan
@@ -98,27 +101,37 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - name: Scan for committed secret patterns
+      - name: Check tracked paths and secret patterns without logging values
         shell: bash
         run: |
           set -euo pipefail
-          # Excludes:
-          #   *.vcxproj/.filters  - MSBuild project files
-          #   *.iss               - Inno Setup template builds config from runtime input, not a secret
-          #   security.yml        - this scanner's own regex would self-match
-          # Allowlisted placeholders (documentation examples, not real secrets):
-          #   replace-with-a-strong-shared-secret-of-32-plus-chars (EN)
-          #   *segredo* (PT docs: "segredo-forte...", "segredo...", "segredo por cliente")
-          #   *secure-test-key* / *-test-key (test fixtures)
-          if grep -RInE 'BEGIN (RSA|OPENSSH|PRIVATE)|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9_]{36,}|github_pat_|xox[baprs]-|security\.(client_psk\.[^[:space:]=]+|psk)\s*=\s*[^[:space:]#]+' \
-            --exclude-dir=.git \
-            --exclude='*.vcxproj' \
-            --exclude='*.vcxproj.filters' \
-            --exclude='*.iss' \
-            --exclude='security.yml' \
-            . | grep -v 'replace-with-a-strong-shared-secret-of-32-plus-chars' | grep -v 'secure-test-key' | grep -v -- '-test-key' | grep -v 'segredo'; then
-            echo "Potential secret material found. Remove it or explicitly tune the scanner."
-            exit 1
-          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, re, sys
+          files = subprocess.check_output(['git','ls-files','-z']).decode('utf-8').strip('\0').split('\0')
+          reserved = re.compile(r'(?i)(?:^|/)(?:config(?:\.[^/]+)?\.properties|appsettings[^/]*\.json|\.env(?:\..*)?|\.npmrc|\.netrc|credentials(?:\..*)?|secrets?(?:\..*)?|[^/]+\.(?:dpapi|key|pfx|pem|p12|crt|cer|pub|jks|sqlite3?|db(?:-wal|-shm)?|log|zip|7z|bak|exe|dll|pdb))$|(?:^|/)(?:dist|logs?|data|e2e-runs|vcpkg_installed|node_modules|\.codex|\.claude|\.aws|\.ssh)(?:/|$)')
+          signatures = [
+              r'-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED |DSA )?PRIVATE KEY-----',
+              r'AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{24,}|xox[baprs]-[A-Za-z0-9-]{10,}',
+              r'(?i)security\.(?:client_psk\.[^\s=]+|psk)\s*=\s*[^\s#]+',
+              r'(?i)(?:password|passwd|secret|token|access_key|api_key|connectionstring)["\x27]?\s*[:=]\s*["\x27][^"\x27\r\n]{4,}["\x27]',
+              r'(?i)https?://[^/\s:]+:[^/\s]+@|[A-Z]:[\\/]Users[\\/]|(?:\b10\.|\b192\.168\.|\b172\.(?:1[6-9]|2\d|3[01])\.)\d{1,3}\.\d{1,3}\b',
+          ]
+          failures = 0
+          for name in files:
+              path = Path(name)
+              if reserved.search(name) or path.is_symlink():
+                  print('::error::Private or unsupported file in tracked tree')
+                  failures += 1
+                  continue
+              content = path.read_text(encoding='utf-8-sig')
+              if '\0' in content: raise ValueError('Unexpected binary file')
+              for number, line in enumerate(content.splitlines(),1):
+                  if any(re.search(pattern,line) for pattern in signatures):
+                      print(f'::error file={name},line={number}::Review potential secret or local deployment value')
+                      failures += 1
+          print(f'Inspected {len(files)} files. Findings: {failures}')
+          sys.exit(1 if failures else 0)
+          PY

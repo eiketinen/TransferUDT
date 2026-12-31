@@ -1,5 +1,8 @@
 #include "RadarConfig.h"
 
+#include "../TransferCore/PathEncoding.h"
+#include "../TransferCore/ProtectedSecret.h"
+
 constexpr const char* CONFIG_ENV_VAR = "AGENT_CONFIG_PATH";
 
 // Resolves configuration file path from environment with default fallback.
@@ -23,6 +26,15 @@ static std::string getEnvValue(const char *name) {
         return result;
     }
     return "";
+}
+
+static std::filesystem::path resolveConfigRelativePath(
+    const std::string &configFilePath, const std::string &configuredPath) {
+    auto path = transferudt::pathFromUtf8(configuredPath);
+    if (path.is_relative()) {
+        path = transferudt::pathFromUtf8(configFilePath).parent_path() / path;
+    }
+    return path.lexically_normal();
 }
 
 static bool isPlaceholderPsk(const std::string& value) {
@@ -99,7 +111,8 @@ std::vector<RadarConfig::ServerEndpoint> RadarConfig::parseServerTargets(const s
 
 // Loads config.properties values and applies defaults/validation rules.
 RadarConfig::RadarConfig() {
-    auto configMap = RadarConfig::loadConfigFile(getConfigFilePathFromEnv());
+    const std::string configFilePath = getConfigFilePathFromEnv();
+    auto configMap = RadarConfig::loadConfigFile(configFilePath);
 
     // Load configuration parameters with validation.
     std::string serverTargetsRaw = RadarConfig::loadConfigParam<std::string>(
@@ -412,6 +425,12 @@ RadarConfig::RadarConfig() {
         [](const std::string&) { return true; }
     );
 
+    const std::string configuredProtectedPskFile =
+        RadarConfig::loadConfigParam<std::string>(
+            configMap, "security.psk_protected_file", "",
+            "Security protected PSK file path invalid",
+            [](const std::string&) { return true; });
+
     securityClientId = RadarConfig::loadConfigParam<std::string>(
         configMap, "security.client_id", "agent-default",
         "Security client id invalid",
@@ -529,6 +548,31 @@ RadarConfig::RadarConfig() {
         const std::string sharedEnvPsk = getEnvValue("TRANSFERUDT_SECURITY_PSK");
         if (!sharedEnvPsk.empty()) {
             securityPreSharedKey = sharedEnvPsk;
+        } else {
+            std::string protectedPskFile =
+                getEnvValue("AGENT_SECURITY_PSK_PROTECTED_FILE");
+            bool protectedPathCameFromConfig = false;
+            if (protectedPskFile.empty()) {
+                protectedPskFile =
+                    getEnvValue("TRANSFERUDT_SECURITY_PSK_PROTECTED_FILE");
+            }
+            if (protectedPskFile.empty()) {
+                protectedPskFile = configuredProtectedPskFile;
+                protectedPathCameFromConfig = !protectedPskFile.empty();
+            }
+            if (!protectedPskFile.empty()) {
+                if (protectedPathCameFromConfig &&
+                    !securityPreSharedKey.empty() &&
+                    !isPlaceholderPsk(securityPreSharedKey)) {
+                    throw std::runtime_error(
+                        "Configure either security.psk or "
+                        "security.psk_protected_file, not both.");
+                }
+                securityPreSharedKey =
+                    transferudt::readDpapiProtectedSecretFile(
+                        resolveConfigRelativePath(configFilePath,
+                                                  protectedPskFile));
+            }
         }
     }
 
@@ -586,7 +630,9 @@ RadarConfig::RadarConfig() {
         (securityEnabled || securityHandshakeEnabled) &&
         (securityPreSharedKey.size() < 32 || isPlaceholderPsk(securityPreSharedKey))) {
         throw std::runtime_error(
-            "security.psk must contain a non-placeholder secret with at least 32 characters when security is enabled.");
+            "security.psk or security.psk_protected_file must resolve to a "
+            "non-placeholder secret with at least 32 characters when "
+            "security is enabled.");
     }
 
     logFlushLevel = RadarConfig::loadConfigParam<std::string>(
@@ -595,7 +641,7 @@ RadarConfig::RadarConfig() {
     );
 
     std::string exclude_files_str = RadarConfig::loadConfigParam<std::string>(
-        configMap, "watcher.exclude.files", "agent.log", // Default exclusion list
+        configMap, "watcher.exclude.files", "agent.log,desktop.ini", // Default exclusion list
         "Invalid exclusion string", [](const std::string&) { return true; }
     );
     watcherExcludeFiles = split(exclude_files_str, ',');
@@ -616,4 +662,3 @@ RadarConfig& RadarConfig::getInstance() {
     static RadarConfig instance;
     return instance;
 }
-

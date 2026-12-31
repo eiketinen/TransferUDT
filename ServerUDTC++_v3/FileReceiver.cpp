@@ -1,4 +1,4 @@
-﻿#include "FileReceiver.h"
+#include "FileReceiver.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <system_error>
 #include <thread>
 
 #ifdef _WIN32
@@ -22,6 +23,24 @@ std::wstring utf8_to_wstring(const std::string &str) {
   MultiByteToWideChar(CP_UTF8, 0, &str[0], (int)str.size(), &wstrTo[0],
                       size_needed);
   return wstrTo;
+}
+
+std::string path_to_utf8(const fs::path &path) {
+  const std::wstring wide = path.wstring();
+  if (wide.empty()) {
+    return {};
+  }
+  const int sizeNeeded = WideCharToMultiByte(
+      CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), static_cast<int>(wide.size()),
+      nullptr, 0, nullptr, nullptr);
+  if (sizeNeeded <= 0) {
+    return {};
+  }
+  std::string utf8(static_cast<size_t>(sizeNeeded), '\0');
+  WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
+                      static_cast<int>(wide.size()), utf8.data(), sizeNeeded,
+                      nullptr, nullptr);
+  return utf8;
 }
 #endif
 
@@ -93,6 +112,85 @@ std::string buildVersionedFilename(const std::string &filename) {
   return filename.substr(0, dot) + suffix + filename.substr(dot);
 }
 
+#ifndef _WIN32
+std::string path_to_utf8(const fs::path &path) { return path.string(); }
+#endif
+
+bool isLowerSha256(const std::string &value) {
+  return value.size() == 64 &&
+         std::all_of(value.begin(), value.end(), [](unsigned char ch) {
+           return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+         });
+}
+
+bool pathsEquivalentLexically(const fs::path &left, const fs::path &right) {
+  std::error_code leftError;
+  std::error_code rightError;
+  fs::path normalizedLeft = fs::absolute(left, leftError).lexically_normal();
+  fs::path normalizedRight =
+      fs::absolute(right, rightError).lexically_normal();
+#ifdef _WIN32
+  fs::path comparableLeft = leftError ? left : normalizedLeft;
+  fs::path comparableRight = rightError ? right : normalizedRight;
+  comparableLeft.make_preferred();
+  comparableRight.make_preferred();
+  const std::wstring leftText = comparableLeft.wstring();
+  const std::wstring rightText = comparableRight.wstring();
+  return _wcsicmp(leftText.c_str(), rightText.c_str()) == 0;
+#else
+  return (leftError ? left : normalizedLeft) ==
+         (rightError ? right : normalizedRight);
+#endif
+}
+
+bool flushFileDurably(const fs::path &path, std::string &error) {
+#ifdef _WIN32
+  const fs::path normalized = normalizePathForFs(path);
+  HANDLE handle = CreateFileW(
+      normalized.c_str(), GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    error = std::system_category().message(static_cast<int>(GetLastError()));
+    return false;
+  }
+  const BOOL flushed = FlushFileBuffers(handle);
+  const DWORD flushError = flushed ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(handle);
+  if (!flushed) {
+    error = std::system_category().message(static_cast<int>(flushError));
+    return false;
+  }
+  return true;
+#else
+  (void)path;
+  (void)error;
+  return true;
+#endif
+}
+
+bool publishFileAtomically(const fs::path &stagingPath,
+                           const fs::path &finalPath, std::string &error) {
+#ifdef _WIN32
+  const fs::path normalizedStaging = normalizePathForFs(stagingPath);
+  const fs::path normalizedFinal = normalizePathForFs(finalPath);
+  if (!MoveFileExW(normalizedStaging.c_str(), normalizedFinal.c_str(),
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    error = std::system_category().message(static_cast<int>(GetLastError()));
+    return false;
+  }
+  return true;
+#else
+  std::error_code ec;
+  fs::rename(stagingPath, finalPath, ec);
+  if (ec) {
+    error = ec.message();
+    return false;
+  }
+  return true;
+#endif
+}
+
 FileReceiver::FileReceiver(Database &db,
                            std::unique_ptr<IFileIntegrityVerifier> verifierArg,
                            ServerConfig &config, ThreadPool &pool)
@@ -122,8 +220,7 @@ FileReceiver::FileReceiver(Database &db,
  * @return True if the directory exists or was successfully created, false
  * otherwise.
  *
- * @throws fs::filesystem_error If a filesystem error occurs while checking or
- * creating the directory.
+ * Concurrent creators are successful when the resulting path is a directory.
  */
 bool FileReceiver::ensureDirectoryExists(const fs::path &dirPath) {
   try {
@@ -132,13 +229,9 @@ bool FileReceiver::ensureDirectoryExists(const fs::path &dirPath) {
       if (fs::create_directories(normalizedDirPath)) {
         Logger::getInstance().debug("FileReceiver::ensureDirectoryExists",
                                     "Created directory: {}", dirPath.string());
-        return true;
       }
-
-      Logger::getInstance().error("FileReceiver::ensureDirectoryExists",
-                                  "Failed to create directory: {}",
-                                  dirPath.string());
-      return false;
+      // false also means another transfer created this shared directory.
+      // Validate the postcondition instead of treating that race as failure.
     }
 
     if (!fs::is_directory(normalizedDirPath)) {
@@ -195,6 +288,21 @@ FileReceiver::getReconstructedFilePath(const std::string &clientAddress,
   return reconstructedFolder / path_from_utf8(filename);
 }
 
+fs::path FileReceiver::getStagingFilePath(const std::string &clientAddress,
+                                          const std::string &filename,
+                                          const std::string &transferId) {
+  const fs::path finalPath =
+      getReconstructedFilePath(clientAddress, filename);
+  const fs::path stagingDirectory =
+      finalPath.parent_path() / path_from_utf8(".transferudt-partials");
+  const std::string identity =
+      isLowerSha256(transferId) ? transferId : "legacy";
+  const fs::path stagingName =
+      finalPath.filename().wstring() + L"." + utf8_to_wstring(identity) +
+      L".partial";
+  return stagingDirectory / stagingName;
+}
+
 /**
  * Receives and processes a single file chunk.
  * Verifies the chunk's hash, saves the chunk to disk, and updates the database.
@@ -223,6 +331,8 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
   const auto samePathPolicy = config.getChangedFilesServerPolicy();
   std::string reconKey;
   fs::path reconstructedFilePath;
+  fs::path stagingFilePath;
+  fs::path previousPartialPath;
   bool replaceReconstructedFile = false;
   bool resetPartialTransfer = false;
   bool versionedSamePathTransfer = false;
@@ -230,6 +340,8 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
   auto refreshEffectivePath = [&]() {
     reconKey = buildReconstructionKey(clDirKey, filename);
     reconstructedFilePath = getReconstructedFilePath(clDirKey, filename);
+    stagingFilePath = getStagingFilePath(
+        clDirKey, filename, effectiveChunk.getTransferId());
   };
   auto switchToVersionedFilename = [&]() {
     filename = buildVersionedFilename(originalFilename);
@@ -255,12 +367,8 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
   refreshEffectivePath();
 
   // Check whether reconstruction has already been completed for this file.
-  // NOTE: We cannot rely on fs::exists(reconstructedFilePath) alone because chunks
-  // are written directly to the reconstructed path via seekp(chunkOffset).
-  // After the very first chunk is written, the file exists but is NOT
-  // fully reconstructed.
-  //
-  // Completion is detected by:
+  // The consumer-visible path contains only atomically published files. Partial
+  // bytes are written to a same-volume staging path. Completion is detected by:
   // 1) in-memory reconstruction state for this process;
   // 2) reconstructed_files persistence in the database;
   // 3) existing output file with zero chunk metadata in DB (external/prebuilt file).
@@ -315,6 +423,15 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
     }
 
     hasChunkRows = database.getChunkRowCount(clDirKey, filename) > 0;
+    if (hasChunkRows) {
+      const auto existingChunks = database.getChunksForFile(clDirKey, filename);
+      if (!existingChunks.empty()) {
+        previousPartialPath = existingChunks.front().getFilePath();
+        if (!resetPartialTransfer) {
+          stagingFilePath = previousPartialPath;
+        }
+      }
+    }
     if (hasChunkRows && !effectiveChunk.getTransferId().empty()) {
       const std::string activeTransferId =
           database.getActiveTransferId(clDirKey, filename);
@@ -329,12 +446,22 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
           return ReceiveResult::Failed;
         }
         resetPartialTransfer = true;
+        stagingFilePath = getStagingFilePath(
+            clDirKey, filename, effectiveChunk.getTransferId());
         Logger::getInstance().infoC(
             "FileReceiver::receiveChunk", filename,
             "Replacing interrupted transfer '{}' with new transfer '{}' for "
             "'{}'.",
             activeTransferId, effectiveChunk.getTransferId(), filename);
       }
+    }
+    if (!hasChunkRows && !isFirstChunk) {
+      Logger::getInstance().warningC(
+          "FileReceiver::receiveChunk", filename,
+          "Chunk {} for '{}' arrived without chunk-zero state. Requesting a "
+          "full file retry.",
+          effectiveChunk.getChunkNumber(), filename);
+      return ReceiveResult::RestartRequired;
     }
     const bool fileExistsOnDisk =
         fs::exists(normalizePathForFs(reconstructedFilePath));
@@ -376,11 +503,11 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
     if (it != reconstructionStatus.end() && it->second &&
         !replaceReconstructedFile) {
       Logger::getInstance().warningC("FileReceiver::receiveChunk", filename,
-                                     "Chunk {} for file '{}' already exists. "
-                                     "Skipping processing of this chunk.",
-                                     effectiveChunk.getChunkNumber(),
-                                     effectiveChunk.getFilename());
-      return ReceiveResult::AlreadyCompleted;
+                                     "Finalization for file '{}' is already in "
+                                     "progress. Deferring chunk {}.",
+                                     effectiveChunk.getFilename(),
+                                     effectiveChunk.getChunkNumber());
+      return ReceiveResult::Stored;
     }
   }
 
@@ -404,18 +531,19 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
   }
 
   // 2. Determine Path and Ensure Directory
-  fs::path reconstructedFolder = reconstructedFilePath.parent_path();
+  fs::path reconstructedFolder = stagingFilePath.parent_path();
   if (!ensureDirectoryExists(reconstructedFolder)) {
     Logger::getInstance().criticalC(
         "FileReceiver::receiveChunk", filename,
         "Failed to ensure directory exists for file: {}",
-        reconstructedFilePath.string());
+        stagingFilePath.string());
     return ReceiveResult::Failed;
   }
 
   const std::string clientDirectory =
       effectiveChunk.getClientAddress() + "/" + effectiveChunk.getDirectory();
   bool chunkKnownInDb = false;
+  bool duplicateSuccessfulChunk = false;
   try {
     if (!resetPartialTransfer &&
         database.isChunkSuccessful(clientDirectory,
@@ -426,7 +554,7 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
           "Chunk {} for file '{}' was already stored successfully. Skipping "
           "duplicate without updating counters.",
           effectiveChunk.getChunkNumber(), effectiveChunk.getFilename());
-      return ReceiveResult::Stored;
+      duplicateSuccessfulChunk = true;
     }
 
     chunkKnownInDb =
@@ -454,8 +582,8 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
     return ReceiveResult::Failed;
   }
 
-  // 3. Write Chunk to File
-  try {
+  // 3. Write Chunk to the non-visible staging file.
+  if (!duplicateSuccessfulChunk) try {
     std::string fileKey =
         buildReconstructionKey(clDirKey, effectiveChunk.getFilename());
     std::mutex &fileMutex = getFileMutex(fileKey);
@@ -466,39 +594,33 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
         effectiveChunk.getTotalFileSize() > 0
             ? static_cast<uintmax_t>(effectiveChunk.getTotalFileSize())
             : static_cast<uintmax_t>(chunkData.size());
-    const fs::path normalizedReconstructedPath =
-        normalizePathForFs(reconstructedFilePath);
+    const fs::path normalizedStagingPath = normalizePathForFs(stagingFilePath);
     if (replaceReconstructedFile || resetPartialTransfer) {
-      try {
-        database.beginTransaction();
-        if (replaceReconstructedFile) {
-          database.deleteReconstructedFile(clDirKey, filename);
-        }
-        database.deleteChunksByFile(clDirKey, filename);
-        database.commitTransaction();
-      } catch (...) {
-        database.rollbackTransaction();
-        throw;
-      }
+      database.resetTransferState(clDirKey, filename,
+                                  replaceReconstructedFile);
 
       {
         std::lock_guard<std::mutex> reconstructionLock(reconstructionMutex);
         reconstructionStatus.erase(reconKey);
       }
 
+      const fs::path partialToRemove =
+          resetPartialTransfer && !previousPartialPath.empty()
+              ? previousPartialPath
+              : stagingFilePath;
       std::error_code fsError;
-      if (fs::exists(normalizedReconstructedPath, fsError)) {
-        fs::remove(normalizedReconstructedPath, fsError);
+      if (fs::exists(normalizePathForFs(partialToRemove), fsError)) {
+        fs::remove(normalizePathForFs(partialToRemove), fsError);
       }
       if (fsError) {
         throw std::runtime_error(
-            "Failed to replace reconstructed file: " + fsError.message());
+            "Failed to reset partial transfer: " + fsError.message());
       }
     }
 
     if (!prepareOutputFileForChunk(effectiveChunk, chunkData.size(),
                                    reconstructedFolder,
-                                   normalizedReconstructedPath,
+                                   normalizedStagingPath,
                                    targetFileSize)) {
       throw std::runtime_error("File storage budget or disk space rejected chunk");
     }
@@ -512,7 +634,7 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
     for (int attempt = 1; attempt <= kMaxWriteAttempts; ++attempt) {
       std::ofstream ofs;
 
-      ofs.open(normalizedReconstructedPath,
+      ofs.open(normalizedStagingPath,
                std::ios::binary | std::ios::in | std::ios::out);
       if (!ofs.is_open()) {
         lastError = "Failed to open file for direct writing";
@@ -523,7 +645,7 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
               "FileReceiver::receiveChunk", filename,
               "Open attempt {}/{} failed for '{}'. Retrying in {} ms. errno={} "
               "({})",
-              attempt, kMaxWriteAttempts, reconstructedFilePath.string(),
+              attempt, kMaxWriteAttempts, stagingFilePath.string(),
               kRetryDelay.count(), errno, errnoBuffer);
           std::this_thread::sleep_for(kRetryDelay);
           continue;
@@ -532,7 +654,7 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
         Logger::getInstance().errorC(
             "FileReceiver::receiveChunk", filename,
             "Failed to open chunk file for writing after {} attempts: {}",
-            kMaxWriteAttempts, reconstructedFilePath.string());
+            kMaxWriteAttempts, stagingFilePath.string());
         throw std::runtime_error(lastError);
       }
 
@@ -545,7 +667,7 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
           Logger::getInstance().warningC(
               "FileReceiver::receiveChunk", filename,
               "Write attempt {}/{} failed for '{}'. Retrying in {} ms.",
-              attempt, kMaxWriteAttempts, reconstructedFilePath.string(),
+              attempt, kMaxWriteAttempts, stagingFilePath.string(),
               kRetryDelay.count());
           std::this_thread::sleep_for(kRetryDelay);
           continue;
@@ -554,7 +676,7 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
         Logger::getInstance().errorC(
             "FileReceiver::receiveChunk", filename,
             "Error writing data to file after {} attempts: {}",
-            kMaxWriteAttempts, reconstructedFilePath.string());
+            kMaxWriteAttempts, stagingFilePath.string());
         throw std::runtime_error(lastError);
       }
 
@@ -565,7 +687,7 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
           Logger::getInstance().warningC(
               "FileReceiver::receiveChunk", filename,
               "Close attempt {}/{} failed for '{}'. Retrying in {} ms.",
-              attempt, kMaxWriteAttempts, reconstructedFilePath.string(),
+              attempt, kMaxWriteAttempts, stagingFilePath.string(),
               kRetryDelay.count());
           std::this_thread::sleep_for(kRetryDelay);
           continue;
@@ -574,7 +696,7 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
         Logger::getInstance().errorC(
             "FileReceiver::receiveChunk", filename,
             "Error occurred during closing of file after {} attempts: {}",
-            kMaxWriteAttempts, reconstructedFilePath.string());
+            kMaxWriteAttempts, stagingFilePath.string());
         throw std::runtime_error(lastError);
       }
 
@@ -590,12 +712,12 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
   } catch (const std::exception &e) {
     Logger::getInstance().criticalC("FileReceiver::receiveChunk", filename,
                                     "Exception writing chunk to file {}: {}",
-                                    reconstructedFilePath.string(), e.what());
+                                    stagingFilePath.string(), e.what());
     return ReceiveResult::Failed;
   }
 
   // 4. Update Database
-  try {
+  if (!duplicateSuccessfulChunk) try {
     if (!chunkKnownInDb) {
       chunkKnownInDb = database.getChunkStatus(clientDirectory,
                                                effectiveChunk.getFilename(),
@@ -605,8 +727,10 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
       database.insertChunk(clientDirectory, effectiveChunk.getFilename(),
                            effectiveChunk.getChunkNumber(),
                            effectiveChunk.getTotalChunk(),
-                           effectiveChunk.getHash(), reconstructedFilePath,
-                           effectiveChunk.getTransferId());
+                           effectiveChunk.getHash(), stagingFilePath,
+                           effectiveChunk.getTransferId(),
+                           effectiveChunk.getChunkOffset(), chunkData.size(),
+                           effectiveChunk.getTotalFileSize());
       Logger::getInstance().infoC(
           "FileReceiver::receiveChunk", filename,
           "Successfully saved chunk {} for file '{}' to DB.",
@@ -669,25 +793,26 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
 
   Logger::getInstance().infoC(
       "FileReceiver::receiveChunk", filename,
-      "All {} chunks received for '{}'. Enqueuing finalization.",
+      "All {} chunks received for '{}'. Verifying before acknowledgement.",
       declaredTotalChunks, effectiveChunk.getFilename());
 
   const std::string key = fileKey;
+  bool ownsFinalization = false;
   {
     std::lock_guard<std::mutex> lock(reconstructionMutex);
     if (reconstructionStatus.find(key) == reconstructionStatus.end() ||
         !reconstructionStatus[key]) {
       reconstructionStatus[key] = true;
-      try {
-        threadPool.addTask([this, cAddress = clDir,
-                            fname = effectiveChunk.getFilename()]() {
-          this->tryReconstructFile(cAddress, fname);
-        });
-      } catch (...) {
-        reconstructionStatus.erase(key);
-      }
+      ownsFinalization = true;
     }
   }
+
+  if (!ownsFinalization) {
+    return ReceiveResult::Stored;
+  }
+
+  const FinalizationResult finalization =
+      tryReconstructFile(clDir, effectiveChunk.getFilename());
 
   {
     std::lock_guard<std::mutex> lockCounters(remainingChunksMutex);
@@ -697,316 +822,97 @@ FileReceiver::receiveChunk(const ChunkMetadata &chunk,
     std::lock_guard<std::mutex> lock(versionedTransfersMutex);
     versionedTransferFilenames.erase(originalReconKey);
   }
-  return ReceiveResult::JustCompleted;
+  if (finalization == FinalizationResult::Published) {
+    return ReceiveResult::JustCompleted;
+  }
+  if (finalization == FinalizationResult::RetryRequired) {
+    return ReceiveResult::RestartRequired;
+  }
+  return ReceiveResult::Failed;
 }
 
-/**
- * Attempts to reconstruct a file from its chunks stored in the database.
- *
- * This function retrieves the chunks for the specified file, validates their
- * sequence and count, and then reconstructs the file by merging the chunks. It
- * also updates the file status in the database and cleans up the chunk
- * directory after successful reconstruction.
- *
- * @param filename The name of the file to be reconstructed.
- *
- * @return None
- *
- * @throws DatabaseException If a database error occurs during reconstruction
- * preparation or status update.
- * @throws std::exception If any other error occurs during reconstruction
- * attempt.
- */
-void FileReceiver::tryReconstructFile(const std::string &clientAddress,
-                                      const std::string &filename) {
-  Logger::getInstance().infoC("FileReconstructor::tryReconstructFile", filename,
-                              "Attempting reconstruction for file: {}",
-                              filename);
-  bool success = false;
-  std::vector<ChunkMetadata> chunks;
+void FileReceiver::resetPartialTransfer(const std::string &clientAddress,
+                                        const std::string &filename,
+                                        const fs::path &stagingPath,
+                                        const std::string &reason) {
+  Logger::getInstance().errorC(
+      "FileReceiver::resetPartialTransfer", filename,
+      "Discarding partial transfer for '{}': {}. Agent must resend from "
+      "chunk zero.",
+      filename, reason);
 
   try {
-    chunks = database.getChunksForFile(clientAddress, filename);
-    if (chunks.empty()) {
-      Logger::getInstance().warningC("FileReconstructor::tryReconstructFile",
-                                     filename,
-                                     "No successful chunks found for file '{}' "
-                                     "during reconstruction attempt.",
-                                     filename);
-      return; // Exit if no chunks found
-    }
-
-    // Basic validation: check if sequence is contiguous and matches total count.
-    // Adaptive transfers only know the total once the final chunk arrives, so
-    // use the maximum declared total across successful chunks.
-    int expectedTotal = 0;
-    for (const auto &chunk : chunks) {
-      expectedTotal = (std::max)(expectedTotal, chunk.getTotalChunk());
-    }
-    if (expectedTotal <= 0) {
-      Logger::getInstance().warningC(
-          "FileReconstructor::tryReconstructFile", filename,
-          "No final chunk has declared the total count for '{}'. Aborting "
-          "finalization.",
-          filename);
-      return;
-    }
-    if (static_cast<int>(chunks.size()) != expectedTotal) {
-      Logger::getInstance().warningC(
-          "FileReconstructor::tryReconstructFile", filename,
-          "Mismatch in chunk count for '{}'. Expected {}, found {}. Aborting "
-          "finalization.",
-          filename, expectedTotal, chunks.size());
-      return; // Don't finalize if count mismatch
-    }
-    for (size_t i = 0; i < chunks.size(); ++i) {
-      if (chunks[i].getChunkNumber() != static_cast<int>(i)) {
-        Logger::getInstance().warningC(
-            "FileReconstructor::tryReconstructFile", filename,
-            "Chunk sequence error for '{}'. Expected chunk {}, found {}. "
-            "Aborting finalization.",
-            filename, i, chunks[i].getChunkNumber());
-        return; // Don't finalize if sequence isn't 0, 1, 2...
-      }
-    }
-    success = true;
-
-  } catch (const DatabaseException &e) {
-    Logger::getInstance().errorC(
-        "FileReconstructor::tryReconstructFile", filename,
-        "Database error during finalization preparation for '{}': {}", filename,
-        e.what());
-    success = false;
+    database.deleteChunksByFile(clientAddress, filename);
   } catch (const std::exception &e) {
     Logger::getInstance().errorC(
-        "FileReconstructor::tryReconstructFile", filename,
-        "Error during finalization attempt for '{}': {}", filename, e.what());
-    success = false;
+        "FileReceiver::resetPartialTransfer", filename,
+        "Failed to remove partial DB state for '{}': {}", filename, e.what());
   }
 
-  // Update final status based on finalization result
-  try {
-    if (success) {
-      Logger::getInstance().infoC("FileReconstructor", filename,
-                                  "Successfully finalized file: {}", filename);
+  std::error_code removeError;
+  if (!stagingPath.empty() &&
+      fs::exists(normalizePathForFs(stagingPath), removeError)) {
+    fs::remove(normalizePathForFs(stagingPath), removeError);
+  }
+  if (removeError) {
+    Logger::getInstance().errorC(
+        "FileReceiver::resetPartialTransfer", filename,
+        "Failed to remove staging file for '{}': {}", filename,
+        removeError.message());
+  }
+}
 
-      fs::path reconstructedPath =
-          getReconstructedFilePath(clientAddress, filename);
-      database.beginTransaction();
-      database.addReconstructedFile(clientAddress, filename, reconstructedPath,
-                                    chunks.front().getTransferId());
-      database.deleteChunksByFile(clientAddress, filename);
-      database.commitTransaction();
+fs::path FileReceiver::migrateLegacyPartialFile(
+    const Database::InProgressFileInfo &info) {
+  if (info.filePath.empty()) {
+    return getStagingFilePath(info.clientAddress, info.filename,
+                              info.transferId);
+  }
 
-    } else {
-      Logger::getInstance().errorC("FileReconstructor::tryReconstructFile",
-                                   filename, "Failed to finalize file: {}",
-                                   filename);
-    }
-  } catch (const DatabaseException &e) {
-    database.rollbackTransaction(); // Rollback on error
-    Logger::getInstance().criticalC(
-        "FileReconstructor::tryReconstructFile", filename,
-        "Database error updating final file status for '{}': {}", filename,
-        e.what());
+  const fs::path finalPath =
+      getReconstructedFilePath(info.clientAddress, info.filename);
+  if (!pathsEquivalentLexically(info.filePath, finalPath)) {
+    return info.filePath;
+  }
+
+  const fs::path stagingPath =
+      getStagingFilePath(info.clientAddress, info.filename, info.transferId);
+  std::error_code existsError;
+  if (!fs::exists(normalizePathForFs(finalPath), existsError) || existsError) {
+    return info.filePath;
+  }
+  if (!ensureDirectoryExists(stagingPath.parent_path())) {
+    return info.filePath;
+  }
+
+  std::string moveError;
+  if (!publishFileAtomically(finalPath, stagingPath, moveError)) {
+    Logger::getInstance().warningC(
+        "FileReceiver::migrateLegacyPartialFile", info.filename,
+        "Could not hide legacy partial '{}': {}. It will be validated in "
+        "place before completion.",
+        info.filename, moveError);
+    return info.filePath;
   }
 
   try {
-    std::lock_guard<std::mutex> lock(reconstructionMutex);
-    std::string key = buildReconstructionKey(clientAddress, filename);
-    auto it = reconstructionStatus.find(key);
-    if (it != reconstructionStatus.end()) {
-      reconstructionStatus.erase(it);
-      Logger::getInstance().infoC(
-          "FileReconstructor", filename,
-          "Finalization status for file '{}' has been cleared.", filename);
-    }
+    database.updateChunkFilePath(info.clientAddress, info.filename,
+                                 stagingPath);
   } catch (const std::exception &e) {
+    std::string rollbackError;
+    (void)publishFileAtomically(stagingPath, finalPath, rollbackError);
     Logger::getInstance().errorC(
-        "FileReconstructor", filename,
-        "Failed to clear finalization status for '{}': {}", filename, e.what());
-  }
-}
-
-uintmax_t FileReceiver::calculateDirectorySize(const fs::path &path) const {
-  std::error_code ec;
-  const fs::path normalizedPath = normalizePathForFs(path);
-  const bool exists = fs::exists(normalizedPath, ec);
-  if (ec) {
-    return (std::numeric_limits<uintmax_t>::max)();
-  }
-  if (!exists) {
-    return 0;
-  }
-  const bool isDirectory = fs::is_directory(normalizedPath, ec);
-  if (ec || !isDirectory) {
-    return (std::numeric_limits<uintmax_t>::max)();
+        "FileReceiver::migrateLegacyPartialFile", info.filename,
+        "Failed to migrate DB path for legacy partial '{}': {}", info.filename,
+        e.what());
+    return info.filePath;
   }
 
-  uintmax_t total = 0;
-  constexpr auto options = fs::directory_options::skip_permission_denied;
-  fs::recursive_directory_iterator it(normalizedPath, options, ec);
-  const fs::recursive_directory_iterator end;
-  while (it != end) {
-    if (ec) {
-      return (std::numeric_limits<uintmax_t>::max)();
-    }
-
-    const fs::file_status status = it->symlink_status(ec);
-    if (ec) {
-      return (std::numeric_limits<uintmax_t>::max)();
-    }
-    if (fs::is_symlink(status)) {
-      return (std::numeric_limits<uintmax_t>::max)();
-    }
-    if (fs::is_regular_file(status)) {
-      const uintmax_t fileSize = it->file_size(ec);
-      if (ec ||
-          total > (std::numeric_limits<uintmax_t>::max)() - fileSize) {
-        return (std::numeric_limits<uintmax_t>::max)();
-      }
-      total += fileSize;
-    }
-
-    it.increment(ec);
-  }
-
-  return total;
-}
-
-bool FileReceiver::hasClientStorageBudget(const std::string &clientAddress,
-                                          uintmax_t additionalBytes) const {
-  const uintmax_t maxClientStorage =
-      static_cast<uintmax_t>(config.getMaxClientStorageBytes());
-  if (additionalBytes > maxClientStorage) {
-    return false;
-  }
-
-  const fs::path clientRoot = reconstructedPath / clientAddress;
-  const uintmax_t usedBytes = calculateDirectorySize(clientRoot);
-  if (usedBytes == (std::numeric_limits<uintmax_t>::max)()) {
-    Logger::getInstance().error(
-        "FileReceiver::hasClientStorageBudget",
-        "Failed to calculate storage usage for client '{}'", clientAddress);
-    return false;
-  }
-
-  return usedBytes <= maxClientStorage - additionalBytes;
-}
-
-bool FileReceiver::prepareOutputFileForChunk(
-    const ChunkMetadata &chunk, size_t chunkDataSize,
-    const fs::path &reconstructedFolder,
-    const fs::path &normalizedReconstructedPath, uintmax_t targetFileSize) {
-  const std::string filename = chunk.getFilename();
-  if (targetFileSize > static_cast<uintmax_t>(config.getMaxFileSizeBytes())) {
-    Logger::getInstance().warningC(
-        "FileReceiver::prepareOutputFileForChunk", filename,
-        "Rejecting file '{}' because declared size {} exceeds configured "
-        "server.max_file_size_mb budget.",
-        filename, targetFileSize);
-    return false;
-  }
-
-  if (chunk.getTotalFileSize() > 0) {
-    const uint64_t declaredSize = chunk.getTotalFileSize();
-    const uint64_t chunkOffset = chunk.getChunkOffset();
-    if (chunkOffset > declaredSize ||
-        static_cast<uint64_t>(chunkDataSize) > declaredSize - chunkOffset) {
-      Logger::getInstance().warningC(
-          "FileReceiver::prepareOutputFileForChunk", filename,
-          "Rejecting chunk {} for '{}' because offset/size exceeds declared "
-          "file size.",
-          chunk.getChunkNumber(), filename);
-      return false;
-    }
-  }
-
-  std::lock_guard<std::mutex> budgetLock(storageBudgetMutex);
-  std::error_code existsEc;
-  const bool isNewFile = !fs::exists(normalizedReconstructedPath, existsEc);
-  if (existsEc) {
-    Logger::getInstance().errorC(
-        "FileReceiver::prepareOutputFileForChunk", filename,
-        "Failed to check output file existence for '{}': {}", filename,
-        existsEc.message());
-    return false;
-  }
-
-  if (isNewFile && !hasClientStorageBudget(chunk.getClientAddress(),
-                                           targetFileSize)) {
-    Logger::getInstance().warningC(
-        "FileReceiver::prepareOutputFileForChunk", filename,
-        "Rejecting file '{}' because client '{}' would exceed configured "
-        "server.max_client_storage_mb budget.",
-        filename, chunk.getClientAddress());
-    return false;
-  }
-
-  const uintmax_t requiredSpaceBytes =
-      isNewFile ? targetFileSize : static_cast<uintmax_t>(chunkDataSize);
-  if (!hasSufficientDiskSpace(reconstructedFolder, requiredSpaceBytes)) {
-    Logger::getInstance().criticalC(
-        "FileReceiver::prepareOutputFileForChunk", filename,
-        "Insufficient disk space for file '{}': requires {} bytes.",
-        normalizedReconstructedPath.string(), requiredSpaceBytes);
-    return false;
-  }
-
-  if (!isNewFile) {
-    return true;
-  }
-
-  std::ofstream ofs(normalizedReconstructedPath,
-                    std::ios::binary | std::ios::out);
-  if (!ofs.is_open()) {
-    Logger::getInstance().errorC(
-        "FileReceiver::prepareOutputFileForChunk", filename,
-        "Failed to create output file '{}'.",
-        normalizedReconstructedPath.string());
-    return false;
-  }
-  ofs.close();
-
-  std::error_code resizeEc;
-  fs::resize_file(normalizedReconstructedPath, targetFileSize, resizeEc);
-  if (resizeEc) {
-    Logger::getInstance().errorC(
-        "FileReceiver::prepareOutputFileForChunk", filename,
-        "Failed to pre-allocate file '{}': {}",
-        normalizedReconstructedPath.string(), resizeEc.message());
-    std::error_code removeEc;
-    fs::remove(normalizedReconstructedPath, removeEc);
-    return false;
-  }
-
-  return true;
-}
-/**
- * Checks if the specified path has sufficient disk space available.
- *
- * @param path the path to check for available disk space
- * @param requiredSpaceBytes the minimum amount of disk space required
- *
- * @return true if the path has sufficient disk space, false otherwise
- *
- * @throws fs::filesystem_error if an error occurs while accessing disk space
- * information
- */
-bool FileReceiver::hasSufficientDiskSpace(const fs::path &path,
-                                          uintmax_t requiredSpaceBytes) {
-  try {
-    // Recupera as informações de espaço do diretório especificado.
-    fs::space_info spaceInfo = fs::space(normalizePathForFs(path));
-    // spaceInfo.available indica o número de bytes disponíveis para utilização.
-    return spaceInfo.available >= requiredSpaceBytes;
-  } catch (const fs::filesystem_error &ex) {
-    Logger::getInstance().error("FileReceiver::hasSufficientDiskSpace",
-                                "Error accessing disk space for path '{}': {}",
-                                path.string(), ex.what());
-    // Em caso de erro, é aconselhável retornar false.
-    return false;
-  }
+  Logger::getInstance().infoC(
+      "FileReceiver::migrateLegacyPartialFile", info.filename,
+      "Moved legacy in-progress output '{}' into hidden staging.",
+      info.filename);
+  return stagingPath;
 }
 
 /**
@@ -1031,6 +937,7 @@ void FileReceiver::loadPendingCounters() {
 
     std::lock_guard<std::mutex> lock(remainingChunksMutex);
     for (const auto &info : counters) {
+      (void)migrateLegacyPartialFile(info);
       std::string fileKey =
           buildReconstructionKey(info.clientAddress, info.filename);
       if (info.totalChunks <= 0) {
@@ -1090,6 +997,3 @@ void FileReceiver::loadPendingCounters() {
         e.what());
   }
 }
-
-
-

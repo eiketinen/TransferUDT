@@ -6,6 +6,24 @@
 #include <iomanip>
 #include "Logger.h"
 
+namespace
+{
+fs::path pathFromUtf8(const std::string& value)
+{
+#if defined(__cpp_char8_t)
+    std::u8string utf8Path;
+    utf8Path.reserve(value.size());
+    for (const unsigned char byte : value)
+    {
+        utf8Path.push_back(static_cast<char8_t>(byte));
+    }
+    return fs::path(utf8Path);
+#else
+    return fs::u8path(value);
+#endif
+}
+}
+
 std::string SHA256FileVerifier::calculateChunkHash(const std::vector<char>& data)
 {
     // Usar a API EVP mais moderna do OpenSSL
@@ -59,7 +77,7 @@ std::string SHA256FileVerifier::calculateChunkHash(const std::vector<char>& data
 
 std::string SHA256FileVerifier::calculateFileHash(const std::string& filePath)
 {
-    std::ifstream file(filePath, std::ios::binary);
+    std::ifstream file(pathFromUtf8(filePath), std::ios::binary);
     if (!file.is_open())
     {
         Logger::getInstance().error("SHA256FileVerifier", "Error opening file for hash calculation: " + filePath);
@@ -93,11 +111,12 @@ std::string SHA256FileVerifier::calculateFileHash(const std::string& filePath)
     while (file)
     {
         file.read(buffer.data(), bufferSize);
-        size_t bytesRead = file.gcount();
+        const std::streamsize bytesRead = file.gcount();
 
         if (bytesRead > 0)
         {
-            if (!EVP_DigestUpdate(ctx, buffer.data(), bytesRead))
+            const auto digestBytes = static_cast<std::size_t>(bytesRead);
+            if (!EVP_DigestUpdate(ctx, buffer.data(), digestBytes))
             {
                 Logger::getInstance().error("SHA256FileVerifier", "Failed to process file chunk for hash");
                 EVP_MD_CTX_free(ctx);

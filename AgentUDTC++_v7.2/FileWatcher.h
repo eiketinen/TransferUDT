@@ -41,6 +41,12 @@ public:
     /// Stops asynchronous watch.
     void stopWatching();
 
+    bool isWatching() const noexcept { return running.load(); }
+
+#ifdef TRANSFERUDT_TESTING
+    friend struct FileWatcherTestAccess;
+#endif
+
 private:
     /// Directory being watched.
     fs::path directoryPath;

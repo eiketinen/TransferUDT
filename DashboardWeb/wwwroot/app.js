@@ -15,13 +15,21 @@ loginForm.addEventListener("submit", async (event) => {
     body: JSON.stringify({ password })
   });
   if (!response.ok) {
-    loginError.textContent = "Login invalido ou configuracao incompleta.";
+    loginError.textContent = response.status === 429
+      ? "Muitas tentativas. Aguarde antes de tentar novamente."
+      : response.status === 503
+        ? "Dashboard temporariamente indisponivel."
+        : "Login invalido.";
     return;
   }
   await showApp();
 });
 
 document.querySelector("#refresh").addEventListener("click", loadAll);
+document.querySelector("#logout").addEventListener("click", async () => {
+  await fetch("/api/logout", { method: "POST" });
+  showLogin();
+});
 document.querySelector("#auto-refresh").addEventListener("change", scheduleRefresh);
 document.querySelector("#metrics-window").addEventListener("change", loadAll);
 document.querySelector("#log-source").addEventListener("change", loadLogs);
@@ -33,6 +41,15 @@ async function showApp() {
   appPanel.hidden = false;
   await loadAll();
   scheduleRefresh();
+}
+
+function showLogin() {
+  if (refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = null;
+  appPanel.hidden = true;
+  loginPanel.hidden = false;
+  document.querySelector("#password").value = "";
+  document.querySelector("#password").focus();
 }
 
 async function checkSession() {
@@ -178,9 +195,7 @@ async function getJson(url, fallback) {
   try {
     const response = await fetch(url);
     if (response.status === 401) {
-      loginPanel.hidden = false;
-      appPanel.hidden = true;
-      if (refreshTimer) clearInterval(refreshTimer);
+      showLogin();
       return fallback;
     }
     return response.ok ? response.json() : fallback;

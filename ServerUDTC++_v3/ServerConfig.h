@@ -101,6 +101,14 @@ public:
     }
     return simulatedAckDelayPatternMillis[chunkNumber];
   }
+  /// @brief Test-only hook that drops exactly one ACK after chunk persistence.
+  bool shouldDropAckAfterPersistOnceForTest() const {
+    return testDropAckAfterPersistOnce;
+  }
+  /// @brief Test-only available disk override; -1 means use the host value.
+  int64_t getTestAvailableDiskSpaceBytes() const {
+    return testAvailableDiskSpaceBytes;
+  }
   /// @brief Returns whether encrypted/authenticated packet transfer is enabled.
   bool isSecurityEnabled() const { return securityEnabled; }
   /// @brief Returns whether PSK challenge-response handshake is enabled.
@@ -278,6 +286,8 @@ private:
   std::vector<std::string> allowedClients;
   std::vector<std::string> allowedClientIds;
   std::vector<int> simulatedAckDelayPatternMillis;
+  bool testDropAckAfterPersistOnce = false;
+  int64_t testAvailableDiskSpaceBytes = -1;
   ChangedFilesServerPolicy changedFilesServerPolicy;
 
   // Funções utilitárias estáticas

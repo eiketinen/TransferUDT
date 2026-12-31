@@ -1,26 +1,60 @@
 ﻿#include "Database.h"
 #include "ServerConfig.h"
+#include "../TransferCore/SQLiteMigration.h"
+#include <cstdint>
 #include <filesystem>
 #include <mutex>
 
 std::unique_ptr<Database> Database::instance = nullptr;
 std::once_flag Database::initFlag;
-thread_local bool Database::m_isTransactionActive = false;
 
 namespace {
-void ignoreDuplicateColumn(sqlite3 *db, const std::string &sql,
-                           const std::string &columnName) {
-  char *errMsg = nullptr;
-  if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &errMsg) != SQLITE_OK) {
-    const std::string error = errMsg ? errMsg : "Unknown error";
-    if (error.find("duplicate column name") == std::string::npos) {
-      Logger::getInstance().error(
-          "Database::Database",
-          "Failed to add " + columnName + " column: " + error);
-    }
-    if (errMsg) {
-      sqlite3_free(errMsg);
-    }
+#ifdef TRANSFERUDT_TESTING
+bool failMigrationAfterDdlForTesting = false;
+#endif
+
+void validateServerSchema(sqlite3 *database) {
+  using transferudt::sqlite::requireColumn;
+  using transferudt::sqlite::requireIndexColumns;
+  using transferudt::sqlite::requireTable;
+
+  for (const auto *table : {"chunks", "reconstructed_files", "error_logs"}) {
+    requireTable(database, "Server", table);
+  }
+  for (const auto *column :
+       {"id", "client_address", "filename", "chunk_number", "total_chunk",
+        "hash", "file_path", "status", "retries", "transfer_id",
+        "chunk_offset", "chunk_size", "total_file_size", "created_at"}) {
+    requireColumn(database, "Server", "chunks", column);
+  }
+  for (const auto *column : {"id", "client_address", "filename",
+                             "reconstructed_path", "transfer_id",
+                             "created_at"}) {
+    requireColumn(database, "Server", "reconstructed_files", column);
+  }
+  for (const auto *column : {"id", "error_message", "error_code",
+                             "severity", "stack_trace", "created_at"}) {
+    requireColumn(database, "Server", "error_logs", column);
+  }
+  requireIndexColumns(database, "Server", "idx_chunks_file_chunk",
+                      {"client_address", "filename", "chunk_number"}, true);
+  requireIndexColumns(database, "Server", "idx_chunks_status_retries",
+                      {"status", "retries"}, false);
+}
+
+void validateServerLegacyFingerprint(sqlite3 *database) {
+  transferudt::sqlite::requireTable(database, "Server legacy", "chunks");
+  transferudt::sqlite::requireTable(database, "Server legacy",
+                                    "reconstructed_files");
+  for (const auto *column : {"client_address", "filename", "chunk_number",
+                             "hash", "file_path"}) {
+    transferudt::sqlite::requireColumn(database, "Server legacy", "chunks",
+                                       column);
+  }
+  for (const auto *column : {"client_address", "filename",
+                             "reconstructed_path"}) {
+    transferudt::sqlite::requireColumn(database, "Server legacy",
+                                       "reconstructed_files", column);
   }
 }
 
@@ -73,13 +107,20 @@ fs::path normalizePathForFs(const fs::path &inputPath) {
 #endif
 }
 } // namespace
+
+#ifdef TRANSFERUDT_TESTING
+void Database::setMigrationFailureForTesting(bool enabled) {
+  failMigrationAfterDdlForTesting = enabled;
+}
+#endif
 /**
  * @brief TransactionGuard constructor: begins a transaction
  * @param conn Shared pointer to the SQLite connection
  */
-TransactionGuard::TransactionGuard(std::shared_ptr<SQLiteConnection> conn)
-    : m_conn(conn), m_committed(false) {
-  SQLiteStatement stmt(m_conn->get(), "BEGIN TRANSACTION;");
+TransactionGuard::TransactionGuard(std::shared_ptr<SQLiteConnection> conn,
+                                   std::recursive_mutex &writerMutex)
+    : m_conn(conn), m_writerLock(writerMutex), m_committed(false) {
+  SQLiteStatement stmt(m_conn->get(), "BEGIN IMMEDIATE TRANSACTION;");
   stmt.step();
 }
 /**
@@ -185,6 +226,13 @@ SQLiteConnection::SQLiteConnection(const std::string &dbPath) : m_db(nullptr) {
   }
 
   sqlite3_busy_timeout(m_db, 5000);
+  try {
+    transferudt::sqlite::exec(m_db, "PRAGMA synchronous=FULL;");
+  } catch (...) {
+    sqlite3_close(m_db);
+    m_db = nullptr;
+    throw;
+  }
 }
 /**
  * @brief Closes the SQLite database connection
@@ -264,6 +312,13 @@ void SQLiteStatement::bindInt(int index, int value) {
                             std::to_string(index));
   }
 }
+
+void SQLiteStatement::bindInt64(int index, int64_t value) {
+  if (sqlite3_bind_int64(m_stmt, index, value) != SQLITE_OK) {
+    throw DatabaseException("Failed to bind int64 parameter at index " +
+                            std::to_string(index));
+  }
+}
 /**
  * @brief Executes the prepared statement
  * @return true if a row is returned, false if no more rows are available
@@ -309,6 +364,10 @@ std::wstring SQLiteStatement::getText16(int column) const {
  */
 int SQLiteStatement::getInt(int column) const {
   return sqlite3_column_int(m_stmt, column);
+}
+
+int64_t SQLiteStatement::getInt64(int column) const {
+  return sqlite3_column_int64(m_stmt, column);
 }
 
 /**
@@ -374,7 +433,19 @@ Database::Database(const std::string dbPath) : m_dbPath(dbPath) {
                                   "Failed to set synchronous=FULL: " + err);
     }
 
-    TransactionGuard tx(conn);
+    auto migration = transferudt::sqlite::prepareMigration(
+        conn->get(), dbFilePath, "Server", 1,
+        transferudt::sqlite::kServerApplicationId,
+        validateServerLegacyFingerprint);
+    if (migration.backupPath) {
+      Logger::getInstance().info(
+          "Database::Database",
+          "Created pre-migration backup: " + migration.backupPath->string());
+    }
+
+    if (migration.fromVersion == 1) {
+      validateServerSchema(conn->get());
+    }
 
     std::string sql = R"(
            CREATE TABLE IF NOT EXISTS chunks (
@@ -388,6 +459,9 @@ Database::Database(const std::string dbPath) : m_dbPath(dbPath) {
             status TEXT CHECK(status IN ('pending', 'success', 'failed')) DEFAULT 'pending',
             retries INTEGER DEFAULT 0,
             transfer_id TEXT NOT NULL DEFAULT '',
+            chunk_offset INTEGER NOT NULL DEFAULT 0,
+            chunk_size INTEGER NOT NULL DEFAULT 0,
+            total_file_size INTEGER NOT NULL DEFAULT 0,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             UNIQUE (client_address, filename, chunk_number)
             );
@@ -396,10 +470,15 @@ Database::Database(const std::string dbPath) : m_dbPath(dbPath) {
     SQLiteStatement stmt(conn->get(), sql);
     stmt.step();
 
-    ignoreDuplicateColumn(
-        conn->get(),
-        "ALTER TABLE chunks ADD COLUMN transfer_id TEXT NOT NULL DEFAULT '';",
-        "chunks.transfer_id");
+    transferudt::sqlite::addColumnIfMissing(
+        conn->get(), "chunks", "transfer_id", "TEXT NOT NULL DEFAULT ''");
+    transferudt::sqlite::addColumnIfMissing(
+        conn->get(), "chunks", "chunk_offset", "INTEGER NOT NULL DEFAULT 0");
+    transferudt::sqlite::addColumnIfMissing(
+        conn->get(), "chunks", "chunk_size", "INTEGER NOT NULL DEFAULT 0");
+    transferudt::sqlite::addColumnIfMissing(
+        conn->get(), "chunks", "total_file_size",
+        "INTEGER NOT NULL DEFAULT 0");
 
     std::string sqlIndexFileChunk = R"(
             CREATE UNIQUE INDEX IF NOT EXISTS idx_chunks_file_chunk ON chunks (client_address, filename, chunk_number);
@@ -427,11 +506,9 @@ Database::Database(const std::string dbPath) : m_dbPath(dbPath) {
     SQLiteStatement stmtReconstructed(conn->get(), sqlReconstructed);
     stmtReconstructed.step();
 
-    ignoreDuplicateColumn(
-        conn->get(),
-        "ALTER TABLE reconstructed_files ADD COLUMN transfer_id TEXT NOT NULL "
-        "DEFAULT '';",
-        "reconstructed_files.transfer_id");
+    transferudt::sqlite::addColumnIfMissing(
+        conn->get(), "reconstructed_files", "transfer_id",
+        "TEXT NOT NULL DEFAULT ''");
 
     std::string sqlErrors = R"(
             CREATE TABLE IF NOT EXISTS error_logs (
@@ -447,7 +524,19 @@ Database::Database(const std::string dbPath) : m_dbPath(dbPath) {
     SQLiteStatement stmtErrors(conn->get(), sqlErrors);
     stmtErrors.step();
 
-    tx.commit();
+    transferudt::sqlite::setApplicationId(
+        conn->get(), transferudt::sqlite::kServerApplicationId);
+    transferudt::sqlite::setUserVersion(conn->get(), 1);
+#ifdef TRANSFERUDT_TESTING
+    if (failMigrationAfterDdlForTesting) {
+      throw transferudt::sqlite::MigrationError(
+          "Injected Server migration failure after DDL.");
+    }
+#endif
+    transferudt::sqlite::validateAfterMigration(
+        conn->get(), "Server", 1, transferudt::sqlite::kServerApplicationId);
+    validateServerSchema(conn->get());
+    migration.commit();
     Logger::getInstance().info("Database",
                                "Database initialized successfully.");
   } catch (const std::exception &e) {
@@ -461,56 +550,6 @@ Database::Database(const std::string dbPath) : m_dbPath(dbPath) {
  * @brief Database destructor: cleans up the database instance
  */
 Database::~Database() {}
-
-void Database::beginTransaction() {
-  // Se uma transação já está ativa nesta thread, não faz nada para evitar
-  // aninhamento problemático.
-  if (m_isTransactionActive) {
-    throw DatabaseException("Nested transactions are not supported.");
-    return;
-  }
-  auto conn = getConnection();
-  SQLiteStatement stmt(conn->get(), "BEGIN TRANSACTION;");
-  stmt.step();
-  m_isTransactionActive = true;
-}
-
-void Database::commitTransaction() {
-  // Só commita se uma transação foi iniciada por esta classe
-  if (!m_isTransactionActive) {
-    return;
-  }
-
-  auto conn = getConnection();
-  try {
-    SQLiteStatement stmt(conn->get(), "COMMIT;");
-    stmt.step();
-    m_isTransactionActive = false;
-  } catch (...) {
-    // Avoid leaving this thread in a permanently "transaction active" state.
-    m_isTransactionActive = false;
-    throw;
-  }
-}
-
-void Database::rollbackTransaction() {
-  // Só faz rollback se uma transação foi iniciada por esta classe
-  if (!m_isTransactionActive) {
-    return;
-  }
-
-  auto conn = getConnection();
-  try {
-    SQLiteStatement stmt(conn->get(), "ROLLBACK;");
-    stmt.step();
-    m_isTransactionActive = false;
-  } catch (...) {
-    // Rollback itself can fail, but caller should still be able to continue
-    // safely.
-    m_isTransactionActive = false;
-    throw;
-  }
-}
 /**
  * @brief Retrieves the singleton instance of the Database class
  * @return Reference to the Database instance
@@ -552,10 +591,14 @@ void Database::initialize(const std::string &dbPath) {
  */
 std::shared_ptr<SQLiteConnection> Database::getConnection() {
   thread_local static std::shared_ptr<SQLiteConnection> thread_conn = nullptr;
+  thread_local static const Database *thread_conn_owner = nullptr;
+  thread_local static std::string thread_conn_path;
 
-  if (!thread_conn) {
+  if (!thread_conn || thread_conn_owner != this || thread_conn_path != m_dbPath) {
     try {
       thread_conn = std::make_shared<SQLiteConnection>(m_dbPath);
+      thread_conn_owner = this;
+      thread_conn_path = m_dbPath;
     } catch (const DatabaseException &e) {
       Logger::getInstance().critical(
           "Database", "Failed to create thread-local DB connection: " +
@@ -577,17 +620,17 @@ void Database::insertChunk(const std::string &client,
                            const std::string &filename, int chunkNumber,
                            int totalChunk, const std::string &hash,
                            const fs::path &filePath,
-                           const std::string &transferId) {
+                           const std::string &transferId,
+                           uint64_t chunkOffset, uint64_t chunkSize,
+                           uint64_t totalFileSize) {
   auto conn = getConnection();
-  std::unique_ptr<TransactionGuard> local_tx;
-  if (!m_isTransactionActive) {
-    local_tx = std::make_unique<TransactionGuard>(conn);
-  }
+  auto local_tx =
+      std::make_unique<TransactionGuard>(conn, m_writeMutex);
 
   std::string sql =
       "INSERT INTO chunks (client_address, filename, chunk_number, "
-      "total_chunk, hash, file_path, transfer_id) VALUES (?, ?, ?, ?, ?, ?, "
-      "?);";
+      "total_chunk, hash, file_path, transfer_id, chunk_offset, chunk_size, "
+      "total_file_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
 
   try {
     SQLiteStatement stmt(conn->get(), sql);
@@ -598,6 +641,9 @@ void Database::insertChunk(const std::string &client,
     stmt.bindText(5, hash);
     stmt.bindText16(6, filePath.wstring());
     stmt.bindText(7, transferId);
+    stmt.bindInt64(8, static_cast<int64_t>(chunkOffset));
+    stmt.bindInt64(9, static_cast<int64_t>(chunkSize));
+    stmt.bindInt64(10, static_cast<int64_t>(totalFileSize));
     stmt.step();
     if (local_tx) {
       local_tx->commit();
@@ -613,6 +659,28 @@ void Database::insertChunk(const std::string &client,
     throw DatabaseException("Failed to insert chunk: " + std::string(e.what()));
   }
 }
+
+void Database::updateChunkFilePath(const std::string &client,
+                                   const std::string &filename,
+                                   const fs::path &filePath) {
+  auto conn = getConnection();
+  auto local_tx =
+      std::make_unique<TransactionGuard>(conn, m_writeMutex);
+  const std::string sql =
+      "UPDATE chunks SET file_path = ? WHERE client_address = ? AND filename = ?;";
+  try {
+    SQLiteStatement stmt(conn->get(), sql);
+    stmt.bindText16(1, filePath.wstring());
+    stmt.bindText(2, client);
+    stmt.bindText(3, filename);
+    stmt.step();
+    local_tx->commit();
+  } catch (const std::exception &e) {
+    rollbackNoThrow(local_tx, "updateChunkFilePath");
+    throw DatabaseException("Failed to update chunk file path: " +
+                            std::string(e.what()));
+  }
+}
 /**
  * @brief Updates the status of a chunk in the database
  * @param filename Name of the file
@@ -623,10 +691,8 @@ void Database::updateChunkStatus(const std::string &client,
                                  const std::string &filename, int chunkNumber,
                                  const std::string &status) {
   auto conn = getConnection();
-  std::unique_ptr<TransactionGuard> local_tx;
-  if (!m_isTransactionActive) {
-    local_tx = std::make_unique<TransactionGuard>(conn);
-  }
+  auto local_tx =
+      std::make_unique<TransactionGuard>(conn, m_writeMutex);
 
   std::string sql = "UPDATE chunks SET status = ? WHERE filename = ? AND "
                     "chunk_number = ? AND client_address = ?;";
@@ -806,7 +872,8 @@ Database::getChunksForFile(const std::string &client,
   auto conn = getConnection();
   std::string sql =
       "SELECT client_address, filename, chunk_number, total_chunk, hash, "
-      "file_path, transfer_id FROM chunks WHERE filename = ? AND client_address = ? AND "
+      "file_path, transfer_id, chunk_offset, chunk_size, total_file_size "
+      "FROM chunks WHERE filename = ? AND client_address = ? AND "
       "status = 'success' ORDER BY chunk_number ASC;";
 
   try {
@@ -817,6 +884,10 @@ Database::getChunksForFile(const std::string &client,
       chunks.emplace_back(stmt.getText(0), stmt.getText(1), stmt.getInt(2),
                           stmt.getInt(3), stmt.getText(4), stmt.getText16(5));
       chunks.back().setTransferId(stmt.getText(6));
+      chunks.back().setChunkOffset(static_cast<uint64_t>(stmt.getInt64(7)));
+      chunks.back().setChunkSize(static_cast<int>(stmt.getInt64(8)));
+      chunks.back().setTotalFileSize(
+          static_cast<uint64_t>(stmt.getInt64(9)));
     }
   } catch (const std::exception &e) {
     logError("Failed to get chunks for file: " + std::string(e.what()));
@@ -836,10 +907,8 @@ void Database::addReconstructedFile(const std::string &clientAddress,
                                     const fs::path &path,
                                     const std::string &transferId) {
   auto conn = getConnection();
-  std::unique_ptr<TransactionGuard> local_tx;
-  if (!m_isTransactionActive) {
-    local_tx = std::make_unique<TransactionGuard>(conn);
-  }
+  auto local_tx =
+      std::make_unique<TransactionGuard>(conn, m_writeMutex);
   // Usa a diretiva 'OR IGNORE' para evitar erros se o arquivo já foi
   // adicionado, o que é seguro neste fluxo.
   std::string sql =
@@ -867,10 +936,8 @@ void Database::addReconstructedFile(const std::string &clientAddress,
 void Database::deleteReconstructedFile(const std::string &clientAddress,
                                        const std::string &filename) {
   auto conn = getConnection();
-  std::unique_ptr<TransactionGuard> local_tx;
-  if (!m_isTransactionActive) {
-    local_tx = std::make_unique<TransactionGuard>(conn);
-  }
+  auto local_tx =
+      std::make_unique<TransactionGuard>(conn, m_writeMutex);
   const std::string sql =
       "DELETE FROM reconstructed_files WHERE client_address = ? AND "
       "filename = ?;";
@@ -895,10 +962,8 @@ void Database::deleteReconstructedFile(const std::string &clientAddress,
 void Database::deleteChunksByFile(const std::string &clientAddress,
                                   const std::string &filename) {
   auto conn = getConnection();
-  std::unique_ptr<TransactionGuard> local_tx;
-  if (!m_isTransactionActive) {
-    local_tx = std::make_unique<TransactionGuard>(conn);
-  }
+  auto local_tx =
+      std::make_unique<TransactionGuard>(conn, m_writeMutex);
   std::string sql =
       "DELETE FROM chunks WHERE client_address = ? AND filename = ?;";
 
@@ -918,6 +983,70 @@ void Database::deleteChunksByFile(const std::string &clientAddress,
   }
 }
 
+void Database::resetTransferState(const std::string &clientAddress,
+                                  const std::string &filename,
+                                  bool deleteReconstructedFile) {
+  auto conn = getConnection();
+  auto transaction =
+      std::make_unique<TransactionGuard>(conn, m_writeMutex);
+  try {
+    if (deleteReconstructedFile) {
+      SQLiteStatement deleteReconstructed(
+          conn->get(),
+          "DELETE FROM reconstructed_files WHERE client_address = ? AND "
+          "filename = ?;");
+      deleteReconstructed.bindText(1, clientAddress);
+      deleteReconstructed.bindText(2, filename);
+      deleteReconstructed.step();
+    }
+
+    SQLiteStatement deleteChunks(
+        conn->get(),
+        "DELETE FROM chunks WHERE client_address = ? AND filename = ?;");
+    deleteChunks.bindText(1, clientAddress);
+    deleteChunks.bindText(2, filename);
+    deleteChunks.step();
+    transaction->commit();
+  } catch (const std::exception &error) {
+    rollbackNoThrow(transaction, "resetTransferState");
+    throw DatabaseException("Failed to atomically reset transfer state: " +
+                            std::string(error.what()));
+  }
+}
+
+void Database::completeReconstructedFile(const std::string &clientAddress,
+                                         const std::string &filename,
+                                         const fs::path &path,
+                                         const std::string &transferId) {
+  auto conn = getConnection();
+  auto transaction =
+      std::make_unique<TransactionGuard>(conn, m_writeMutex);
+  try {
+    SQLiteStatement addReconstructed(
+        conn->get(),
+        "INSERT OR IGNORE INTO reconstructed_files (client_address, filename, "
+        "reconstructed_path, transfer_id) VALUES (?, ?, ?, ?);");
+    addReconstructed.bindText(1, clientAddress);
+    addReconstructed.bindText(2, filename);
+    addReconstructed.bindText16(3, path.wstring());
+    addReconstructed.bindText(4, transferId);
+    addReconstructed.step();
+
+    SQLiteStatement deleteChunks(
+        conn->get(),
+        "DELETE FROM chunks WHERE client_address = ? AND filename = ?;");
+    deleteChunks.bindText(1, clientAddress);
+    deleteChunks.bindText(2, filename);
+    deleteChunks.step();
+    transaction->commit();
+  } catch (const std::exception &error) {
+    rollbackNoThrow(transaction, "completeReconstructedFile");
+    throw DatabaseException(
+        "Failed to atomically publish reconstructed metadata: " +
+        std::string(error.what()));
+  }
+}
+
 /**
  * @brief Logs an error message to the database
  * @param errorMessage Error message to log
@@ -928,6 +1057,7 @@ void Database::deleteChunksByFile(const std::string &clientAddress,
 void Database::logError(const std::string &errorMessage, int errorCode,
                         const std::string &severity,
                         const std::string &stackTrace) {
+  std::lock_guard<std::recursive_mutex> writerLock(m_writeMutex);
   auto conn = getConnection();
 
   try {
@@ -968,6 +1098,8 @@ Database::getInProgressFileCounters() {
   std::string sql = R"(
     SELECT c.client_address,
            c.filename,
+           COALESCE(MIN(c.transfer_id), '') AS transfer_id,
+           COALESCE(MIN(c.file_path), '') AS file_path,
            COALESCE(MAX(c.total_chunk), 0) AS total_chunk,
            COUNT(CASE WHEN c.status = 'success' THEN 1 END) AS successful_count
     FROM chunks c
@@ -984,8 +1116,10 @@ Database::getInProgressFileCounters() {
       InProgressFileInfo info;
       info.clientAddress = stmt.getText(0);
       info.filename = stmt.getText(1);
-      info.totalChunks = stmt.getInt(2);
-      info.successfulCount = stmt.getInt(3);
+      info.transferId = stmt.getText(2);
+      info.filePath = fs::path(stmt.getText16(3));
+      info.totalChunks = stmt.getInt(4);
+      info.successfulCount = stmt.getInt(5);
       result.push_back(std::move(info));
     }
   } catch (const std::exception &e) {

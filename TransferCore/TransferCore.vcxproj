@@ -172,8 +172,11 @@
     <ClInclude Include="CircuitBreaker.h" />
     <ClInclude Include="Interfaces.h" />
     <ClInclude Include="Logger.h" />
+    <ClInclude Include="PathEncoding.h" />
+    <ClInclude Include="ProtectedSecret.h" />
     <ClInclude Include="ResourceManagers.h" />
     <ClInclude Include="SecurityHandshake.h" />
+    <ClInclude Include="SecurityHandshakeInternal.h" />
     <ClInclude Include="SecurePacket.h" />
     <ClInclude Include="ThreadPool.h" />
   </ItemGroup>
@@ -181,11 +184,15 @@
     <ClCompile Include="ChunkPacketParser.cpp" />
     <ClCompile Include="CircuitBreaker.cpp" />
     <ClCompile Include="Logger.cpp" />
+    <ClCompile Include="ProtectedSecret.cpp" />
     <ClCompile Include="SecurityHandshake.cpp" />
+    <ClCompile Include="SecurityHandshakeSigned.cpp" />
+    <ClCompile Include="SecurityHandshakeCertificate.cpp" />
     <ClCompile Include="SecurePacket.cpp" />
     <ClCompile Include="SHA256FileVerifier.cpp" />
     <ClCompile Include="ThreadPool.cpp" />
   </ItemGroup>
+  <Import Project="..\build\TransferUDT.Cpp.props" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets" />
 </Project>

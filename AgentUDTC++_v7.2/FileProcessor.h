@@ -25,6 +25,7 @@ public:
   enum class ChunkProcessingResult {
     Sent,             /**< Chunk was transmitted successfully */
     Failed,           /**< Chunk transmission failed */
+    Deferred,         /**< Preserve this chunk and stop until a later retry */
     SkipRemainingFile /**< Server already has the file; stop sending further
                          chunks */
   };

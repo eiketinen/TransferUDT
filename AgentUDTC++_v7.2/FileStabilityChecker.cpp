@@ -1,5 +1,6 @@
 ﻿#include "FileStabilityChecker.h"
 #include <thread>
+#include "../TransferCore/PathEncoding.h"
 
 FileStabilityChecker::FileStabilityChecker(int checkInterval, int consecutiveChecks)
     : checkIntervalSeconds(checkInterval),
@@ -10,7 +11,7 @@ FileStabilityChecker::FileStabilityChecker(int checkInterval, int consecutiveChe
 void FileStabilityChecker::waitForFileStability(const fs::path& filePath)
 {
     uintmax_t lastSize = 0;
-    std::string filename = filePath.filename().u8string();  
+    std::string filename = transferudt::pathToUtf8(filePath.filename());
 
     try {
         lastSize = fs::file_size(filePath);

@@ -1,5 +1,8 @@
-﻿// main.cpp (AgentUDTC++ entry point)
+// main.cpp (AgentUDTC++ entry point)
 #include <thread>
+#include <future>
+#include <atomic>
+#include <chrono>
 #include <memory> // For std::unique_ptr
 #include <string>
 #include <cstdio> // For printf
@@ -37,6 +40,7 @@ std::unique_ptr<IFileIntegrityVerifier> g_FileVerifierInstance;
 
 // --- Runtime mode flag ---
 bool g_isRunningAsService = false;
+std::atomic<DWORD> g_AgentFailure{NO_ERROR};
 
 // --- Function Prototypes ---
 VOID WINAPI ServiceMain(DWORD argc, LPWSTR* argv);
@@ -57,7 +61,7 @@ bool InitializeSubsystems(bool isService) {
         auto& config = RadarConfig::getInstance(); // Garante que a config seja carregada
         LogEvent("Configuration loaded.", EVENTLOG_INFORMATION_TYPE);
         std::cout << "Configuration loaded." << std::endl;
-        if (isService) ReportSvcStatus(SERVICE_START_PENDING, NO_ERROR, 1000);
+
 
         // 2. Initialize logger (must run after configuration).
         // If logger initialization fails, startup fails critically.
@@ -106,21 +110,26 @@ bool InitializeSubsystems(bool isService) {
             return false; // Falha crítica
         }
 
-        if (isService) ReportSvcStatus(SERVICE_START_PENDING, NO_ERROR, 2000);
 
         // 3. Initialize database (Database is singleton).
         LogEvent("Initializing Database...", EVENTLOG_INFORMATION_TYPE);
         Logger::getInstance().info("Initialize", "Initializing Database...");
         Database::initialize(config.getDBFilePath()); // Usa o caminho da config
+        try {
+            const auto repaired = Database::getInstance().repairLegacyFilePaths(config.getDataDirs());
+            Logger::getInstance().info("Initialize", "Legacy paths repaired with backup: " + std::to_string(repaired));
+        } catch (const std::exception& error) {
+            Logger::safeError("Initialize", std::string("Legacy path repair deferred; original state retained: ") + error.what());
+        }
         Logger::getInstance().info("Initialize", "Database initialized.");
-        if (isService) ReportSvcStatus(SERVICE_START_PENDING, NO_ERROR, 3000);
+
 
         // 4. Initialize file integrity verifier.
         LogEvent("Initializing File Verifier...", EVENTLOG_INFORMATION_TYPE);
         Logger::getInstance().info("Initialize", "Initializing File Verifier...");
         g_FileVerifierInstance = std::make_unique<SHA256FileVerifier>(); // Ou qualquer implementação que você use
         Logger::getInstance().info("Initialize", "File Verifier initialized.");
-        if (isService) ReportSvcStatus(SERVICE_START_PENDING, NO_ERROR, 4000);
+
 
         // 5. Create main agent instance.
         // Pass required dependencies (Database, Verifier).
@@ -129,7 +138,7 @@ bool InitializeSubsystems(bool isService) {
         // Ensure RadarAgent constructor accepts Database& and IFileIntegrityVerifier&.
         g_AgentInstance = std::make_unique<RadarAgent>(Database::getInstance(), *g_FileVerifierInstance);
         Logger::getInstance().info("Initialize", "Agent instance created.");
-        if (isService) ReportSvcStatus(SERVICE_START_PENDING, NO_ERROR, 5000);
+
 
         return true;
     }
@@ -347,6 +356,9 @@ int main(int argc, char* argv[]) {
 
 // --- Service Main Function ---
 VOID WINAPI ServiceMain(DWORD argc, LPWSTR* argv) {
+    (void)argc;
+    (void)argv;
+
     g_isRunningAsService = true; // Confirma que estamos no modo serviço
 
     // 1. Register service control handler.
@@ -372,7 +384,19 @@ VOID WINAPI ServiceMain(DWORD argc, LPWSTR* argv) {
 
     // 4. Initialize subsystems (Logger, DB, Agent instance, etc.).
     LogEvent("Initializing subsystems in service mode...", EVENTLOG_INFORMATION_TYPE);
-    if (!InitializeSubsystems(true)) { // true = é serviço
+    bool initialized = false;
+    try {
+        auto initialization = std::async(std::launch::async, []() { return InitializeSubsystems(true); });
+        while (initialization.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+            ReportSvcStatus(SERVICE_START_PENDING, NO_ERROR, 30000);
+        }
+        initialized = initialization.get();
+    } catch (const std::exception& error) {
+        LogEvent(std::string("Service initialization worker failed: ") + error.what(), EVENTLOG_ERROR_TYPE, true);
+    } catch (...) {
+        LogEvent("Unknown service initialization worker failure.", EVENTLOG_ERROR_TYPE, true);
+    }
+    if (!initialized) {
         LogEvent("Subsystem initialization failed. Stopping service.", EVENTLOG_ERROR_TYPE);
         ReportSvcStatus(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR, 0);
         ShutdownSubsystems(); // Tenta limpar
@@ -407,12 +431,14 @@ VOID WINAPI ServiceMain(DWORD argc, LPWSTR* argv) {
                 std::string errMsg = "Exception in agent thread: " + std::string(ex.what());
                 LogEvent(errMsg, EVENTLOG_ERROR_TYPE);
                 Logger::getInstance().critical("ServiceThread", errMsg);
+                g_AgentFailure = ERROR_EXCEPTION_IN_SERVICE;
                 if (g_hStopEvent != NULL) SetEvent(g_hStopEvent); // Sinaliza falha
             }
             catch (...) {
                 std::string errMsg = "Unknown exception in agent thread.";
                 LogEvent(errMsg, EVENTLOG_ERROR_TYPE);
                 Logger::getInstance().critical("ServiceThread", errMsg);
+                g_AgentFailure = ERROR_EXCEPTION_IN_SERVICE;
                 if (g_hStopEvent != NULL) SetEvent(g_hStopEvent); // Sinaliza falha
             }
             LogEvent("Agent thread exiting.", EVENTLOG_INFORMATION_TYPE);
@@ -473,11 +499,23 @@ VOID WINAPI ServiceMain(DWORD argc, LPWSTR* argv) {
     }
     ReportSvcStatus(SERVICE_STOP_PENDING, NO_ERROR, 2000); // +2 segundos
 
-    // 9. Shutdown subsystems and cleanup.
-    ShutdownSubsystems(); // Chama a função unificada de limpeza
+    // Keep SCM informed while workers release sockets and persistent state.
+    try {
+        auto shutdown = std::async(std::launch::async, []() { ShutdownSubsystems(); });
+        while (shutdown.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+            ReportSvcStatus(SERVICE_STOP_PENDING, NO_ERROR, 30000);
+        }
+        shutdown.get();
+    } catch (const std::exception& error) {
+        g_AgentFailure = ERROR_EXCEPTION_IN_SERVICE;
+        LogEvent(std::string("Service shutdown worker failed: ") + error.what(), EVENTLOG_ERROR_TYPE, true);
+    } catch (...) {
+        g_AgentFailure = ERROR_EXCEPTION_IN_SERVICE;
+        LogEvent("Unknown service shutdown worker failure.", EVENTLOG_ERROR_TYPE, true);
+    }
 
     // 10. Report service as stopped.
-    ReportSvcStatus(SERVICE_STOPPED, NO_ERROR, 0);
+    ReportSvcStatus(SERVICE_STOPPED, g_AgentFailure.load(), 0);
     // LogEvent("Service stopped.", EVENTLOG_INFORMATION_TYPE); // Already logged in ShutdownSubsystems.
     // Logger::getInstance().info("Service", "Service reported as STOPPED."); // Same as above.
 }
@@ -609,7 +647,7 @@ VOID LogEvent(const std::string& message, WORD eventType, bool forceDebugOutput)
             std::string tagged_message = "[ServiceLifetime] " + message;
             if (eventType == EVENTLOG_ERROR_TYPE) Logger::getInstance().error("Service", tagged_message);
             else if (eventType == EVENTLOG_WARNING_TYPE) Logger::getInstance().warning("Service", tagged_message);
-            else Logger::getInstance().info("Service", tagged_message);            
+            else Logger::getInstance().info("Service", tagged_message);
             inLogEvent = false;
         }
         catch (...) {
@@ -689,9 +727,3 @@ VOID LogEvent(const std::string& message, WORD eventType, bool forceDebugOutput)
         }
     }
 }
-
-
-
-
-
-

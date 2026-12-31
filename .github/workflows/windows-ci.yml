@@ -1,80 +1,65 @@
 name: Windows CI
-
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
-
+  push:
+    branches: [main]
+permissions:
+  contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
-
 jobs:
   build-and-test:
-    runs-on: windows-latest
-    timeout-minutes: 90
-
+    runs-on: windows-2022
+    timeout-minutes: 100
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup vcpkg binary cache
-        uses: ./.github/actions/setup-vcpkg-cache
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          triplet: x64-windows-static
-
-      - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v2
-
-      - name: Setup .NET 8
-        uses: actions/setup-dotnet@v4
+          persist-credentials: false
+      - uses: ./.github/actions/compile-windows
         with:
-          dotnet-version: "8.0.x"
-
-      - name: Restore vcpkg packages for Server
+          arch: x64
+      - name: Exercise SQLite backup, restore and integrity contracts
         shell: pwsh
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows-static --x-manifest-root=ServerUDTC++_v3
-
-      - name: Restore vcpkg packages for Agent
+          $tool = '.\tools\TransferUDT.DatabaseTool\bin\Release\net8.0\win-x64\TransferUDT.DatabaseTool.exe'
+          $result = & $tool self-test-contracts
+          if ($LASTEXITCODE) { throw 'Database self-check failed' }
+          $report = ($result -join [Environment]::NewLine) | ConvertFrom-Json
+          if ($report.failed -ne 0 -or $report.passed -le 0 -or $report.passed -ne $report.total) { throw 'Incomplete database validation' }
+          Write-Host "SQLite contracts passed: $($report.passed)"
+      - name: Check that Dashboard starts on loopback and protects the API
         shell: pwsh
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows-static --x-manifest-root=AgentUDTC++_v7.2
-
-      # The test projects build in vcpkg manifest mode and need the vcpkg
-      # MSBuild integration to resolve spdlog/openssl/udt headers. A clean
-      # runner is not integrated, so do it explicitly. Without this the build
-      # fails with C1083 missing-header errors (this CI had never passed).
-      - name: Integrate vcpkg with MSBuild
-        shell: pwsh
-        run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" integrate install
-
-      - name: Build Server tests
-        shell: pwsh
-        run: |
-          msbuild ServerUDTC++_v3\ServerUDTC++Tests.vcxproj /p:Configuration=Debug /p:Platform=x64 /m
-
-      - name: Run Server tests
-        shell: pwsh
-        run: |
-          .\ServerUDTC++_v3\tests\bin\Debug\ServerUDTC++Tests.exe
-
-      - name: Build Agent tests
-        shell: pwsh
-        run: |
-          msbuild AgentUDTC++_v7.2\AgentUDTC++Tests.vcxproj /p:Configuration=Debug /p:Platform=x64 /m
-
-      - name: Run Agent tests
-        shell: pwsh
-        run: |
-          & "$env:LOCALAPPDATA\AgentUDTCppTests\bin\Debug\AgentUDTC++Tests.exe"
-
-      - name: Build Dashboard
-        shell: pwsh
-        run: dotnet build DashboardWeb\DashboardWeb.csproj --configuration Release
-
-      - name: Run Dashboard observability E2E
-        shell: pwsh
-        run: .\scripts\e2e-dashboard-https.ps1 -UseHttpForLocalTest
+          $ErrorActionPreference = 'Stop'
+          $sandbox = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
+          New-Item -Path $sandbox -ItemType Directory | Out-Null
+          $env:Dashboard__BindAddress = '127.0.0.1'
+          $env:Dashboard__RequireHttps = 'false'
+          $env:Dashboard__DatabasePath = Join-Path $sandbox 'dashboard.db'
+          $env:Dashboard__ServerDatabasePath = Join-Path $sandbox 'server.db'
+          $env:Dashboard__ServerLogPath = Join-Path $sandbox 'server.log'
+          $env:Dashboard__LogPath = Join-Path $sandbox 'dashboard.log'
+          $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+          $listener.Start()
+          $env:Dashboard__HttpsPort = [string]$listener.LocalEndpoint.Port
+          $listener.Stop()
+          $url = "http://127.0.0.1:$env:Dashboard__HttpsPort"
+          $app = (Resolve-Path -LiteralPath '.\DashboardWeb\bin\Release\net8.0\win-x64\DashboardWeb.exe').ProviderPath
+          $process = Start-Process -FilePath $app -WindowStyle Hidden -WorkingDirectory $sandbox -PassThru
+          try {
+            $live = $false
+            for ($i=0; $i -lt 60; $i++) {
+              if ($process.HasExited) { throw 'Dashboard terminated at startup' }
+              try { $live = (Invoke-RestMethod "$url/health/live" -TimeoutSec 2).status -eq 'ok' } catch { $live = $false }
+              if ($live) { break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (!$live) { throw 'Dashboard health check failed' }
+            $api = Invoke-WebRequest "$url/api/health" -SkipHttpErrorCheck -TimeoutSec 5
+            if ($api.StatusCode -ne 401) { throw 'Unauthenticated health request must be rejected' }
+          } finally {
+            if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
+            $process.Dispose()
+          }

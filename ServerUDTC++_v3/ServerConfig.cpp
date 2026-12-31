@@ -1,4 +1,6 @@
 ﻿#include "ServerConfig.h"
+#include "../TransferCore/PathEncoding.h"
+#include "../TransferCore/ProtectedSecret.h"
 #include <cstring>
 #include <limits>
 constexpr const char* CONFIG_ENV_VAR = "SERVER_CONFIG_PATH";
@@ -23,6 +25,15 @@ static std::string getEnvValue(const char *name) {
         return result;
     }
     return "";
+}
+
+static std::filesystem::path resolveConfigRelativePath(
+    const std::string &configFilePath, const std::string &configuredPath) {
+    auto path = transferudt::pathFromUtf8(configuredPath);
+    if (path.is_relative()) {
+        path = transferudt::pathFromUtf8(configFilePath).parent_path() / path;
+    }
+    return path.lexically_normal();
 }
 
 static bool isPlaceholderPsk(const std::string& value) {
@@ -110,7 +121,8 @@ static std::vector<int> parseNonNegativeIntList(const std::string& raw,
 }
 
 ServerConfig::ServerConfig() {
-    auto configMap = ServerConfig::loadConfigFile(getConfigFilePathFromEnv());
+    const std::string configFilePath = getConfigFilePathFromEnv();
+    auto configMap = ServerConfig::loadConfigFile(configFilePath);
 
     // Carrega os parâmetros de configuração com validação
 
@@ -176,13 +188,13 @@ ServerConfig::ServerConfig() {
     );
     maxClientStorageBytes =
         megabytesToBytes(maxClientStorageMb, "server.max_client_storage_mb");
-	
+
     maxConnection = ServerConfig::loadConfigParam<int>(
 		configMap, "max.connection", DEFAULT_MAX_CONNECTION,
 		"Max connection must be positive",
 		[](int conn) { return conn > 0; }
-	);  
-    
+	);
+
     numThreads = ServerConfig::loadConfigParam<int>(
         configMap, "work.threads", DEFAULT_WORKER_THREADS,
         "Number of threads must be positive",
@@ -244,7 +256,7 @@ ServerConfig::ServerConfig() {
         [](int64_t buf) { return buf > 0; }
     );
     receiveBuffer = static_cast<DWORDLONG>(rcvBufMB) * 1024 * 1024;
-    
+
     // Conversão da largura de banda de MB/s para bytes/s
     int64_t bandMB = ServerConfig::loadConfigParam<int64_t>(
         configMap, "max.band", DEFAULT_MAX_BAND, // 10 MB/s
@@ -299,6 +311,26 @@ ServerConfig::ServerConfig() {
         parseNonNegativeIntList(ackDelayPatternRaw,
                                 "test.ack_delay_pattern_ms");
 
+    testDropAckAfterPersistOnce = ServerConfig::loadConfigParam<bool>(
+        configMap, "test.drop_ack_after_persist_once", false,
+        "Test ACK drop hook must be true or false", [](bool) { return true; });
+
+    testAvailableDiskSpaceBytes = ServerConfig::loadConfigParam<int64_t>(
+        configMap, "test.available_disk_space_bytes", -1,
+        "Test available disk space must be -1 or a non-negative byte count",
+        [](int64_t value) { return value >= -1; });
+
+    const bool e2eModeEnabled = getEnvValue("TRANSFERUDT_E2E_MODE") == "1";
+    if ((!simulatedAckDelayPatternMillis.empty() ||
+         testDropAckAfterPersistOnce ||
+         testAvailableDiskSpaceBytes >= 0) &&
+        !e2eModeEnabled) {
+        throw std::runtime_error(
+            "test.ack_delay_pattern_ms, test.drop_ack_after_persist_once, and "
+            "test.available_disk_space_bytes require "
+            "TRANSFERUDT_E2E_MODE=1.");
+    }
+
     const std::string changedFilesServerPolicyRaw =
         ServerConfig::loadConfigParam<std::string>(
             configMap, "resend.changed_files.server_policy",
@@ -334,6 +366,12 @@ ServerConfig::ServerConfig() {
         [](const std::string&) { return true; }
     );
 
+    const std::string configuredProtectedPskFile =
+        ServerConfig::loadConfigParam<std::string>(
+            configMap, "security.psk_protected_file", "",
+            "Security protected PSK file path invalid",
+            [](const std::string&) { return true; });
+
     const std::string envPsk = getEnvValue("SERVER_SECURITY_PSK");
     if (!envPsk.empty()) {
         securityPreSharedKey = envPsk;
@@ -341,6 +379,31 @@ ServerConfig::ServerConfig() {
         const std::string sharedEnvPsk = getEnvValue("TRANSFERUDT_SECURITY_PSK");
         if (!sharedEnvPsk.empty()) {
             securityPreSharedKey = sharedEnvPsk;
+        } else {
+            std::string protectedPskFile =
+                getEnvValue("SERVER_SECURITY_PSK_PROTECTED_FILE");
+            bool protectedPathCameFromConfig = false;
+            if (protectedPskFile.empty()) {
+                protectedPskFile =
+                    getEnvValue("TRANSFERUDT_SECURITY_PSK_PROTECTED_FILE");
+            }
+            if (protectedPskFile.empty()) {
+                protectedPskFile = configuredProtectedPskFile;
+                protectedPathCameFromConfig = !protectedPskFile.empty();
+            }
+            if (!protectedPskFile.empty()) {
+                if (protectedPathCameFromConfig &&
+                    !securityPreSharedKey.empty() &&
+                    !isPlaceholderPsk(securityPreSharedKey)) {
+                    throw std::runtime_error(
+                        "Configure either security.psk or "
+                        "security.psk_protected_file, not both.");
+                }
+                securityPreSharedKey =
+                    transferudt::readDpapiProtectedSecretFile(
+                        resolveConfigRelativePath(configFilePath,
+                                                  protectedPskFile));
+            }
         }
     }
 
@@ -389,7 +452,10 @@ ServerConfig::ServerConfig() {
         );
 
     static constexpr const char* CLIENT_PSK_PREFIX = "security.client_psk.";
+    static constexpr const char* CLIENT_PROTECTED_PSK_PREFIX =
+        "security.client_psk_protected_file.";
     static constexpr const char* CLIENT_PUBLIC_KEY_PREFIX = "security.client_public_key.";
+    std::map<std::string, std::string> protectedClientPskFiles;
     for (const auto& entry : configMap) {
         const std::string& key = entry.first;
         if (key.rfind(CLIENT_PSK_PREFIX, 0) == 0) {
@@ -399,6 +465,20 @@ ServerConfig::ServerConfig() {
                     "security.client_psk entries must use a non-empty client id without whitespace.");
             }
             clientPreSharedKeys[clientId] = entry.second;
+        } else if (key.rfind(CLIENT_PROTECTED_PSK_PREFIX, 0) == 0) {
+            const std::string clientId =
+                key.substr(std::strlen(CLIENT_PROTECTED_PSK_PREFIX));
+            if (!isValidClientPskId(clientId)) {
+                throw std::runtime_error(
+                    "security.client_psk_protected_file entries must use a "
+                    "non-empty client id without whitespace.");
+            }
+            if (entry.second.empty()) {
+                throw std::runtime_error(
+                    "security.client_psk_protected_file entries require a "
+                    "protected secret path.");
+            }
+            protectedClientPskFiles[clientId] = entry.second;
         } else if (key.rfind(CLIENT_PUBLIC_KEY_PREFIX, 0) == 0) {
             const std::string clientId = key.substr(std::strlen(CLIENT_PUBLIC_KEY_PREFIX));
             if (!isValidClientPskId(clientId)) {
@@ -407,6 +487,17 @@ ServerConfig::ServerConfig() {
             }
             clientPublicKeyPaths[clientId] = entry.second;
         }
+    }
+
+    for (const auto& entry : protectedClientPskFiles) {
+        if (clientPreSharedKeys.find(entry.first) != clientPreSharedKeys.end()) {
+            throw std::runtime_error(
+                "Configure either security.client_psk.<client_id> or "
+                "security.client_psk_protected_file.<client_id>, not both.");
+        }
+        clientPreSharedKeys[entry.first] =
+            transferudt::readDpapiProtectedSecretFile(
+                resolveConfigRelativePath(configFilePath, entry.second));
     }
 
     const std::string allowedClientsRaw = ServerConfig::loadConfigParam<std::string>(
@@ -476,7 +567,9 @@ ServerConfig::ServerConfig() {
         (securityEnabled || securityHandshakeEnabled) &&
         !hasGlobalPsk && clientPreSharedKeys.empty()) {
         throw std::runtime_error(
-            "security.psk or at least one security.client_psk.<client_id> must contain a non-placeholder secret with at least 32 characters when security is enabled.");
+            "security.psk, security.psk_protected_file, or at least one "
+            "per-client PSK source must resolve to a non-placeholder secret "
+            "with at least 32 characters when security is enabled.");
     }
 
     if (securityIdentityMode == "psk" &&
@@ -505,4 +598,3 @@ std::string ServerConfig::getChangedFilesServerPolicyName() const {
         return "overwrite";
     }
 }
-

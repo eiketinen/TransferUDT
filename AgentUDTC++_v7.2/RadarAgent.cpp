@@ -1,10 +1,23 @@
-﻿#include "RadarAgent.h"
+#include "RadarAgent.h"
+#include "WatchedPathMapper.h"
 #include <chrono>
+#include "../TransferCore/PathEncoding.h"
 #include <filesystem>
 #include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
+
+namespace {
+std::wstring normalizedFileWorkKey(const fs::path &filePath) {
+  std::error_code ec;
+  fs::path normalized = fs::absolute(filePath, ec);
+  if (ec) {
+    normalized = filePath;
+  }
+  return normalized.lexically_normal().wstring();
+}
+} // namespace
 /**
  * Initializes a RadarAgent instance with the given database and file integrity
  * verifier.
@@ -128,47 +141,24 @@ void RadarAgent::start() {
                                   "Agent is already running");
     return;
   }
-  // Start sending pending chunks in a separate thread
-  pendingChunksThread = std::thread(&RadarAgent::pendingChunksThreadFunc, this);
   if (dashboardHeartbeatClient) {
     dashboardHeartbeatClient->start();
   }
 
   // Start file watcher with callback to our handleNewFile method
+  {
+  std::lock_guard<std::mutex> watcherLock(watcherLifecycleMutex);
   for (auto &watcher : fileWatchers) {
 
     if (!running)
       break; // Sai se o serviÃ§o foi parado
 
-    watcher->startWatching([this](const fs::path &filePath) {
-      // Check if file is already being processed
-      if (fileProcessor->isFileBeingProcessed(filePath)) {
-        Logger::getInstance().info("RadarAgent::handleNewFile",
-                                   "File is already being processed; deferring "
-                                   "change check: " +
-                                       filePath.string());
-        threadPool->addTask([this, filePath]() {
-          constexpr int maxWaitAttempts = 240;
-          for (int attempt = 0;
-               running && attempt < maxWaitAttempts &&
-               fileProcessor->isFileBeingProcessed(filePath);
-               ++attempt) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-          }
-
-          if (!running) {
-            return;
-          }
-
-          this->handleNewFile(filePath);
-        });
-        return;
-      }
-
-      this->handleNewFile(filePath);
-    });
+    watcher->startWatching(
+        [this](const fs::path &filePath) { this->handleNewFile(filePath); });
   }
 
+  }
+  pendingChunksThread = std::thread(&RadarAgent::pendingChunksThreadFunc, this);
   Logger::getInstance().info("RadarAgent::start", "Agent started successfully");
 }
 /**
@@ -183,6 +173,9 @@ void RadarAgent::start() {
  * @throws None
  */
 void RadarAgent::stop() {
+  // Keep concurrent callers behind the complete watcher/thread/pool shutdown.
+  std::unique_lock<std::mutex> stopLock(stopMutex);
+
   // Check if already stopped
   if (!running.exchange(false)) {
     return; // JÃ¡ estava parado
@@ -197,8 +190,9 @@ void RadarAgent::stop() {
   }
 
   // Stop file watcher
-  for (auto &watcher : fileWatchers) {
-    watcher->stopWatching();
+  {
+    std::lock_guard<std::mutex> watcherLock(watcherLifecycleMutex);
+    for (auto &watcher : fileWatchers) watcher->stopWatching();
   }
 
   // Wait for pending chunks thread to finish
@@ -224,47 +218,115 @@ void RadarAgent::stop() {
  * processing or processing the file.
  */
 void RadarAgent::handleNewFile(const fs::path &filePath) {
+  if (!running) {
+    return;
+  }
 
-  std::string filepath = filePath.u8string();
+  const std::string filepath = transferudt::pathToUtf8(filePath);
+  const std::wstring workKey = normalizedFileWorkKey(filePath);
 
-  // Add task to thread pool
+  {
+    std::lock_guard<std::mutex> lock(fileWorkMutex);
+    auto [entry, inserted] = fileWorkState.emplace(workKey, false);
+    if (!inserted) {
+      entry->second = true;
+      Logger::getInstance().info(
+          "RadarAgent::handleNewFile",
+          "Coalesced duplicate file event for one post-processing recheck: " +
+              filepath);
+      return;
+    }
+  }
+
   try {
-    threadPool->addTask([this, filePath]() {
-      std::string filepath = filePath.u8string();
-      Logger::getInstance().info("RadarAgent::handleNewFile",
-                                 "Starting file processing: " + filepath);
+    threadPool->addTaskBlocking([this, filePath, filepath, workKey]() {
+      bool repeat = false;
+      do {
+        repeat = false;
+        if (running) {
+          try {
+            Logger::getInstance().info("RadarAgent::handleNewFile",
+                                       "Starting file processing: " + filepath);
 
-      // Process the file and send chunks
-      bool success = fileProcessor->processFile(
-          filePath,
-          [this](const ChunkMetadata &chunk, const std::vector<char> &data,
-                 uint64_t chunkOffset, uint64_t totalFileSize) {
-            NetworkManager::ChunkSendResult sendResult =
-                networkManager->sendChunk(chunk, data, chunkOffset,
-                                          totalFileSize, &running);
-            switch (sendResult) {
-            case NetworkManager::ChunkSendResult::Success:
-              return FileProcessor::ChunkProcessingResult::Sent;
-            case NetworkManager::ChunkSendResult::AlreadyExists:
-              return FileProcessor::ChunkProcessingResult::SkipRemainingFile;
-            default:
-              return FileProcessor::ChunkProcessingResult::Failed;
+            bool deferred = false;
+            const bool success = fileProcessor->processFile(
+                filePath,
+                [this, &deferred](const ChunkMetadata &chunk,
+                       const std::vector<char> &data, uint64_t chunkOffset,
+                       uint64_t totalFileSize) {
+                  const auto sendResult = networkManager->sendChunk(
+                      chunk, data, chunkOffset, totalFileSize, &running);
+                  switch (sendResult) {
+                  case NetworkManager::ChunkSendResult::Success:
+                    return FileProcessor::ChunkProcessingResult::Sent;
+                  case NetworkManager::ChunkSendResult::AlreadyExists:
+                    return FileProcessor::ChunkProcessingResult::SkipRemainingFile;
+                  case NetworkManager::ChunkSendResult::Deferred:
+                  case NetworkManager::ChunkSendResult::RetryFile:
+                    deferred = true;
+                    return FileProcessor::ChunkProcessingResult::Deferred;
+                  default:
+                    if (!running) {
+                      deferred = true;
+                      return FileProcessor::ChunkProcessingResult::Deferred;
+                    }
+                    return FileProcessor::ChunkProcessingResult::Failed;
+                  }
+                });
+            if (success) {
+              Logger::getInstance().info(
+                  "RadarAgent::handleNewFile",
+                  "File processing completed: " + filepath);
+            } else if (deferred) {
+              database.markFileAsFailed(filePath); // No permanent-failure counter.
+              Logger::getInstance().info("RadarAgent::handleNewFile",
+                  "Transfer deferred; persistent file/chunk state retained: " + filepath);
+            } else {
+              Logger::getInstance().error("RadarAgent::handleNewFile",
+                                          "File processing failed: " + filepath);
+              fileProcessor->markAsFileFailed(filePath);
             }
-          });
-      if (success) {
-        Logger::getInstance().info("RadarAgent::handleNewFile",
-                                   "File processing completed: " + filepath);
-      } else {
-        Logger::getInstance().error("RadarAgent::handleNewFile",
-                                    "File processing failed: " + filepath);
-        fileProcessor->markAsFileFailed(filePath);
-      }
+          } catch (const std::exception &error) {
+            Logger::getInstance().error("RadarAgent::handleNewFile",
+                                        "Unhandled file task error for " +
+                                            filepath + ": " + error.what());
+            try {
+              fileProcessor->markAsFileFailed(filePath);
+            } catch (const std::exception &markError) {
+              Logger::getInstance().error(
+                  "RadarAgent::handleNewFile",
+                  "Could not persist failed state for " + filepath + ": " +
+                      markError.what());
+            }
+          } catch (...) {
+            Logger::getInstance().error(
+                "RadarAgent::handleNewFile",
+                "Unknown file task error; clearing coalesced work state for " +
+                    filepath);
+          }
+        }
+
+        std::lock_guard<std::mutex> lock(fileWorkMutex);
+        const auto entry = fileWorkState.find(workKey);
+        if (running && entry != fileWorkState.end() && entry->second) {
+          entry->second = false;
+          repeat = true;
+        } else if (entry != fileWorkState.end()) {
+          fileWorkState.erase(entry);
+        }
+      } while (repeat);
     });
   } catch (const std::exception &e) {
+    {
+      std::lock_guard<std::mutex> lock(fileWorkMutex);
+      fileWorkState.erase(workKey);
+    }
     Logger::getInstance().error("RadarAgent::handleNewFile",
                                 "Error queuing file for processing: " +
                                     std::string(e.what()));
-    fileProcessor->markAsFileFailed(filePath);
+    if (running) {
+      fileProcessor->markAsFileFailed(filePath);
+    }
   }
 }
 /**
@@ -284,6 +346,17 @@ void RadarAgent::pendingChunksThreadFunc() {
     try {
       Logger::getInstance().info("RadarAgent::pendingChunksThreadFunc",
                                  "Checking files for reprocessing...");
+      {
+        std::lock_guard<std::mutex> watcherLock(watcherLifecycleMutex);
+        for (auto& watcher : fileWatchers) {
+          if (running && !watcher->isWatching()) {
+            Logger::getInstance().warning("RadarAgent", "Recovering stopped directory watcher; transfer history retained.");
+            watcher->stopWatching();
+            watcher->startWatching([this](const fs::path& path) { handleNewFile(path); });
+          }
+        }
+      }
+      if (!networkManager->isDeliveryDeferred()) {
       std::vector<fs::path> filesToRetry = fileProcessor->getFilesToRetry();
 
       if (!filesToRetry.empty()) {
@@ -295,6 +368,11 @@ void RadarAgent::pendingChunksThreadFunc() {
           if (!running)
             break; // Sai se o serviÃ§o foi parado
 
+          std::string relativeDirectory;
+          if (!WatchedPathMapper::TryBuildRelativeDirectory(
+                  filePath, RadarConfig::getInstance().getDataDirs(), relativeDirectory)) {
+            continue; // Unresolved legacy rows remain available for operator review.
+          }
           if (fileProcessor->isFileBeingProcessed(filePath)) {
             Logger::getInstance().warning(
                 "RadarAgent::pendingChunksThreadFunc",
@@ -323,6 +401,7 @@ void RadarAgent::pendingChunksThreadFunc() {
       networkManager->sendPendingFailedChunks(running, fileProcessor,
                                               maxRetryAbandon);
 
+      }
       cleanupSentFiles();
 
       if (!running)
@@ -332,6 +411,8 @@ void RadarAgent::pendingChunksThreadFunc() {
       Logger::getInstance().error("RadarAgent::pendingChunksThreadFunc",
                                   "Error in pending chunks thread: " +
                                       std::string(e.what()));
+    } catch (...) {
+      Logger::safeError("RadarAgent", "Unknown pending worker error; retrying without deleting state.");
     }
 
     // Replace sleep_for with a condition-variable wait to allow prompt
@@ -380,7 +461,7 @@ void RadarAgent::cleanupSentFiles() {
       } catch (const std::exception &e) {
         Logger::getInstance().error("RadarAgent::cleanup",
                                     "Failed to clean up file " +
-                                        file_path.u8string() +
+                                        transferudt::pathToUtf8(file_path) +
                                         ". Error: " + std::string(e.what()));
       }
     }

@@ -175,4 +175,3 @@ bool UDTConnection::recvInt(int& value)
     value = ntohl(netVal);
     return true;
 }
-

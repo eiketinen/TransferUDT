@@ -118,4 +118,3 @@ std::string CircuitBreaker::getStateString() {
     default: return "UNKNOWN";
     }
 }
-

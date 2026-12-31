@@ -1,4 +1,5 @@
 #include "WatchedPathMapper.h"
+#include "../TransferCore/PathEncoding.h"
 
 #include <algorithm>
 #include <cwctype>
@@ -168,7 +169,7 @@ bool TryBuildRelativeDirectory(const fs::path &filePath,
     return false;
   }
 
-  relativeDirectory = relative.generic_u8string();
+  relativeDirectory = transferudt::pathToGenericUtf8(relative);
   return true;
 }
 
