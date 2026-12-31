@@ -504,6 +504,8 @@ inline void restoreValidatedBackup(const fs::path &backupPath,
     }
   }
   sqlite3 *source = nullptr;
+  // Open the backup read-only and reject incompatible versions and
+  // application identifiers before creating a replacement database.
   if (openDatabase(backupPath, &source, SQLITE_OPEN_READONLY) != SQLITE_OK) {
     const std::string detail = source ? sqlite3_errmsg(source) : "unknown error";
     if (source) sqlite3_close(source);
@@ -568,6 +570,8 @@ inline void restoreValidatedBackup(const fs::path &backupPath,
   }
 
   sqlite3 *validation = nullptr;
+  // Reopen the copy independently so validation sees the database that
+  // would actually be installed, including the completed backup writes.
   if (openDatabase(temporaryPath, &validation, SQLITE_OPEN_READONLY) !=
       SQLITE_OK) {
     if (validation) sqlite3_close(validation);
@@ -591,6 +595,8 @@ inline void restoreValidatedBackup(const fs::path &backupPath,
     removeDatabaseArtifacts(temporaryPath);
     throw MigrationError("Could not inspect SQLite restore destination.");
   }
+  // A journal without its database may contain recoverable state.
+  // Stop here to avoid pairing it with an unrelated restored database.
   if (!destinationExists) {
     for (const auto &sidecar : destinationSidecars) {
       error.clear();
@@ -656,6 +662,8 @@ inline void restoreValidatedBackup(const fs::path &backupPath,
   }
 
   std::vector<std::pair<fs::path, fs::path>> preservedFiles;
+  // Preserve the database and its sidecars as one recovery set.
+  // Track successful moves so a later failure can undo them in reverse order.
   if (destinationExists) {
     const fs::path preserved =
         databasePath.string() + ".pre-restore." + utcTimestamp();
@@ -688,6 +696,8 @@ inline void restoreValidatedBackup(const fs::path &backupPath,
   }
   error.clear();
   fs::rename(temporaryPath, databasePath, error);
+  // If the replacement cannot be installed, attempt to put the original
+  // files back and preserve the first rollback error for diagnostics.
   if (error) {
     std::string rollbackDetail;
     for (auto it = preservedFiles.rbegin(); it != preservedFiles.rend(); ++it) {

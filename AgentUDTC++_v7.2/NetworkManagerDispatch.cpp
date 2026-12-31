@@ -36,6 +36,8 @@ NetworkManager::ChunkSendResult NetworkManager::sendChunkToTarget(
         "NetworkManager::sendChunkToTarget",
         "Circuit breaker OPEN for " + serverLabel + ". Skipping chunk " +
             std::to_string(chunk.getChunkNumber()) + ".");
+    // Choose the initial payload size before acquiring a connection.
+    // Each attempt checks for shutdown again before touching the pool.
     if (target.adaptiveChunks) {
       target.adaptiveChunks->recordFailure();
     }
@@ -74,6 +76,8 @@ NetworkManager::ChunkSendResult NetworkManager::sendChunkToTarget(
         target.circuitBreaker->reportSuccess();
         return ChunkSendResult::Success;
       }
+      // The peer responded, so an existing file or a file-level retry counts
+      // as a healthy connection. Let the caller decide what to do with the file.
       if (result == ChunkSendResult::AlreadyExists) {
         target.circuitBreaker->reportSuccess();
         connectionWrapper->invalidate();
@@ -189,6 +193,8 @@ NetworkManager::ChunkSendResult NetworkManager::sendPendingChunkToTarget(
       auto sendResult =
           _sendChunkInternal(*connectionWrapper, target, chunk, data,
                              chunkOffset, totalFileSize);
+      // Handle protocol outcomes before charging a failed chunk attempt.
+      // A deferral leaves the saved retry counter available for the next pass.
       if (sendResult == ChunkSendResult::Success) {
         target.circuitBreaker->reportSuccess();
         return ChunkSendResult::Success;
@@ -232,6 +238,8 @@ NetworkManager::ChunkSendResult NetworkManager::sendPendingChunkToTarget(
       }
     }
 
+    // Back off per target and add jitter to spread out reconnects.
+    // The interruptible wait lets the agent stop during the delay.
     if (attemptsForTarget < maxRetries) {
       int delaySeconds = 2 * static_cast<int>(std::pow(2, attemptsForTarget));
       int jitterMilliseconds = 0;

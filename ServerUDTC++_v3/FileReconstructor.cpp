@@ -73,6 +73,8 @@ FileReceiver::tryReconstructFile(const std::string &clientAddress,
     return finish(FinalizationResult::RetryRequired);
   };
 
+  // Check that the transfer has a complete set of chunks before touching
+  // the staging file. A missing chunk requires another delivery.
   if (expectedTotal <= 0 || static_cast<int>(chunks.size()) != expectedTotal) {
     return requireRetry("chunk count does not match the declared total");
   }
@@ -113,6 +115,8 @@ FileReceiver::tryReconstructFile(const std::string &clientAddress,
     }
   }
 
+  // When all byte ranges are available, their contiguous coverage must
+  // end exactly at the declared file size. Older records can lack ranges.
   if (hasPersistedRanges) {
     if (expectedFileSize == 0) {
       expectedFileSize = expectedOffset;
@@ -160,6 +164,8 @@ FileReceiver::tryReconstructFile(const std::string &clientAddress,
     return requireRetry("staged file size does not match authenticated metadata");
   }
 
+  // For content-addressed transfers, a size match alone is insufficient.
+  // Check the candidate before publishing it or accepting a recovered file.
   if (isLowerSha256(transferId)) {
     const std::string actualHash =
         verifier->calculateFileHash(path_to_utf8(normalizePathForFs(candidatePath)));
@@ -174,6 +180,8 @@ FileReceiver::tryReconstructFile(const std::string &clientAddress,
         filename);
   }
 
+  // Flush staged bytes before publishing the final name. A failed flush
+  // must leave the transfer eligible for recovery.
   if (!pathsEquivalentLexically(candidatePath, finalPath)) {
     std::string flushError;
     if (!flushFileDurably(candidatePath, flushError)) {
